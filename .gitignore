@@ -11,3 +11,7 @@ app.bin
 app.arm64
 app.x86_64
 build/
+windows/webview2/
+Microsoft.Web.WebView2.Core.dll
+Microsoft.Web.WebView2.WinForms.dll
+WebView2Loader.dll

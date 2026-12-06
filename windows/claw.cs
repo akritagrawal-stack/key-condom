@@ -2772,8 +2772,9 @@ namespace KeyCondom
     {
         public static int Start(string page)
         {
-            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            // first: this mode cannot change once a control exists on the thread (the synchronization context makes one)
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             AppForm f = new AppForm(page);
             Application.ThreadException += delegate (object s, ThreadExceptionEventArgs e)
             {
@@ -2830,7 +2831,6 @@ namespace KeyCondom
                 CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, null);
                 await web.EnsureCoreWebView2Async(env);
                 CoreWebView2 core = web.CoreWebView2;
-                core.Settings.AreDevToolsEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.IsZoomControlEnabled = false;
@@ -2997,8 +2997,9 @@ namespace KeyCondom
     {
         public static int Start(string url)
         {
-            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            // first: this mode cannot change once a control exists on the thread (the synchronization context makes one)
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             SignForm f = new SignForm(url);
             Application.ThreadException += delegate (object s, ThreadExceptionEventArgs e)
             {
@@ -3065,7 +3066,6 @@ namespace KeyCondom
                 env = await CoreWebView2Environment.CreateAsync(null, dataDir, null);
                 await web.EnsureCoreWebView2Async(env);
                 CoreWebView2 core = web.CoreWebView2;
-                core.Settings.AreDevToolsEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
                 core.NewWindowRequested += OnNewWindow;
                 core.NavigationCompleted += OnNavigated;

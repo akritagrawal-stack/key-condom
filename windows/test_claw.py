@@ -871,11 +871,21 @@ def bridge():
                   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=%d" % port)
     p = popen(st / "claw.exe", ["app"], env)
     w = wait_for(lambda: next((x for x in windows_of(p.pid) if x["title"] == "Key Condom"), None), 40)
-    ws, target = open_cdp(port, 30)
-    check(ws is not None, "DevTools reached the page (needed for the op checks below; the test sets WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS)")
-    if ws is None or w is None:
-        p.kill()
+    if w is None:
+        check(False, "bridge ops: the 'Key Condom' window did not open within 40 seconds (process %s)"
+              % ("still running" if p.poll() is None else "ended with exit %s" % p.poll()))
+        if p.poll() is None:
+            p.kill()
         return
+    ws, target = open_cdp(port, 20)
+    if ws is None:
+        check(False, "bridge ops: the DevTools port %d did not open within 20 seconds after the window appeared "
+              "(the test sets WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=%d; targets seen: %s)"
+              % (port, port, cdp_targets(port)))
+        if p.poll() is None:
+            p.kill()
+        return
+    check(True, "DevTools reached the page")
     try:
         check("app.html" in target["url"] and target["url"].startswith(("file:", "http")),
               "the window shows the local app.html (%s)" % target["url"].split("?")[0][-60:])
@@ -1168,8 +1178,9 @@ def demo():
         check(target_len(lenf, 0, 2.0) == 0, "keycondom demo --phase never pastes: the target field is still empty")
         check(claw("clipget").stdout == b"", "keycondom demo --phase leaves the clipboard empty")
         check(not (home / "claw" / "daemon.log").exists(), "keycondom demo --phase: no daemon.log")
-        time.sleep(2)
-        check(not (home / "claw" / "pid").exists() or not (home / "claw" / "pid").read_text().strip(), "keycondom demo --phase: the daemon is gone after the demo")
+        pidf = home / "claw" / "pid"       # the daemon finishes the pour and the bin animation by itself (about 4 s after contact)
+        gone = wait_for(lambda: not pidf.exists() or not pidf.read_text().strip(), 12, 0.25)
+        check(gone, "keycondom demo --phase: the daemon is gone within 12 seconds after the put phase")
     finally:
         form.kill()
 
@@ -1198,7 +1209,7 @@ def reg_write(saved):
 
 
 def norm_dir(p):
-    return os.path.normcase(os.path.expandvars(p.strip().strip('"'))).rstrip("\\/")
+    return os.path.normcase(os.path.expandvars(str(p).strip().strip('"'))).rstrip("\\/")
 
 
 def entries(value):

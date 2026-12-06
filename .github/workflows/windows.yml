@@ -99,6 +99,7 @@ jobs:
             Write-Host "Signed claw.exe and keycondom.exe"
           } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
       - name: Build dist/key-condom-setup.exe
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force
@@ -110,6 +111,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the installer build failed" }
           Get-Item dist/key-condom-setup.exe
       - name: Sign the installer (only when the certificate secrets exist)
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -129,6 +131,7 @@ jobs:
             Write-Host "Signed dist/key-condom-setup.exe"
           } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
       - name: Install it silently and check the installed program
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           # the installer installs with no questions, and the installed program runs
@@ -163,6 +166,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
+          if (!(Test-Path publik-app-token.txt) -and (Test-Path "$env:RUNNER_TEMP/tok/publik-app-token.txt")) { Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force }
           $items = @("claw.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "app.html", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
           if (Test-Path install.cmd) { $items += "install.cmd" }
           New-Item -ItemType Directory -Force dist | Out-Null

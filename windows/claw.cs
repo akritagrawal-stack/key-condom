@@ -2524,7 +2524,10 @@ namespace KeyCondom
             return ok ? 0 : 1;
         }
 
-        /// A new user data folder name in %TEMP%. Old ones that a crash left behind are removed.
+        static FileStream lockFile;
+
+        /// A new user data folder in %TEMP%, made at once; this process keeps claw.lock in it open until the end, so another
+        /// start can tell a live folder from one that a killed run left behind. Those are removed here.
         public static string NewDataDir()
         {
             string root = Path.GetTempPath();
@@ -2532,16 +2535,40 @@ namespace KeyCondom
             {
                 foreach (string d in Directory.GetDirectories(root, "keycondom-webview-*"))
                 {
-                    try { if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(d) > TimeSpan.FromDays(1)) Directory.Delete(d, true); } catch (Exception) { }
+                    try
+                    {
+                        string lk = Path.Combine(d, "claw.lock");
+                        if (File.Exists(lk))
+                        {
+                            FileStream f = null;
+                            try { f = new FileStream(lk, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+                            catch (Exception) { continue; }          // a live program holds it
+                            f.Dispose();
+                        }
+                        else if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(d) < TimeSpan.FromDays(1)) continue;   // too new to know
+                        Directory.Delete(d, true);
+                    }
+                    catch (Exception) { }
                 }
             }
             catch (Exception) { }
-            return Path.Combine(root, "keycondom-webview-" + Guid.NewGuid().ToString("N"));
+            string dir = Path.Combine(root, "keycondom-webview-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try { lockFile = new FileStream(Path.Combine(dir, "claw.lock"), FileMode.Create, FileAccess.ReadWrite, FileShare.None); }
+            catch (Exception) { }
+            return dir;
+        }
+
+        static void ReleaseLock()
+        {
+            try { if (lockFile != null) lockFile.Dispose(); } catch (Exception) { }
+            lockFile = null;
         }
 
         /// Delete the folder. The browser processes of the web view let go of it a moment after the window is gone.
         public static void DeleteDir(string dir)
         {
+            ReleaseLock();
             for (int i = 0; i < 60; i++)
             {
                 try
@@ -2565,7 +2592,9 @@ namespace KeyCondom
             f.ClientSize = want;
             Size got = f.ClientSize;
             if (got != want) f.Size = new Size(f.Width + want.Width - got.Width, f.Height + want.Height - got.Height);
+            // the whole window is inside the work area (the screen without the taskbar): on a small screen it gets smaller
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            if (f.Width > wa.Width || f.Height > wa.Height) f.Size = new Size(Math.Min(f.Width, wa.Width), Math.Min(f.Height, wa.Height));
             f.Location = new Point(wa.Left + Math.Max(0, (wa.Width - f.Width) / 2), wa.Top + Math.Max(0, (wa.Height - f.Height) / 2));
         }
 
@@ -2586,6 +2615,7 @@ namespace KeyCondom
         public static void Die(string line, int code, string dataDir)
         {
             Out.Err(line);
+            ReleaseLock();
             try { Directory.Delete(dataDir, true); } catch (Exception) { }
             Environment.Exit(code);
         }
@@ -2841,6 +2871,13 @@ namespace KeyCondom
 
         string state = "starting";
         System.Windows.Forms.Timer watchdog;
+        bool closing;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            closing = true;
+            base.OnFormClosing(e);
+        }
 
         /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the
         /// process with 70 and one line that says where it stopped. (Missing files and no runtime were refused before, with 69.)
@@ -2853,11 +2890,12 @@ namespace KeyCondom
                 web.Dock = DockStyle.Fill;
                 web.DefaultBackgroundColor = BackColor;
                 Controls.Add(web);
+                ActiveControl = web;                   // the keys go to the page
                 Show();
                 WebHost.Front(this);
                 watchdog = new System.Windows.Forms.Timer();
                 watchdog.Interval = 20000;
-                watchdog.Tick += delegate { WebHost.Die("claw app: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Tick += delegate { if (!closing) WebHost.Die("claw app: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
                 watchdog.Start();
                 state = "creating the web view environment";
                 CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
@@ -2892,6 +2930,8 @@ namespace KeyCondom
             }
             catch (Exception ex)
             {
+                // the window was closed while the web view was starting (E_ABORT and the like): a normal close
+                if (closing || IsDisposed) return;
                 WebHost.Die("claw app: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
             }
         }
@@ -2900,8 +2940,11 @@ namespace KeyCondom
         {
             try
             {
-                Uri u = new Uri(uri);
-                return u.IsFile && string.Equals(u.LocalPath, new Uri(page).LocalPath, StringComparison.OrdinalIgnoreCase);
+                // the path only: the query (page=steps, bridge=status ...) and the fragment are not part of the file
+                int cut = uri.IndexOfAny(new char[] { '?', '#' });
+                Uri u = new Uri(cut >= 0 ? uri.Substring(0, cut) : uri);
+                string mine = new Uri(page).LocalPath.Replace('/', '\\');
+                return u.IsFile && string.Equals(u.LocalPath.Replace('/', '\\'), mine, StringComparison.OrdinalIgnoreCase);
             }
             catch (Exception) { return false; }
         }
@@ -2930,6 +2973,7 @@ namespace KeyCondom
             }
             state = "page loaded";
             if (watchdog != null) watchdog.Stop();
+            try { web.Focus(); } catch (Exception) { }
             if (shotStarted || string.IsNullOrEmpty(shotPath)) return;
             shotStarted = true;
             try
@@ -3136,6 +3180,13 @@ namespace KeyCondom
 
         string state = "starting";
         System.Windows.Forms.Timer watchdog;
+        bool closing;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            closing = true;
+            base.OnFormClosing(e);
+        }
 
         /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the process with 70.
         public async void Begin()
@@ -3146,11 +3197,12 @@ namespace KeyCondom
                 web = new WebView2();
                 web.Dock = DockStyle.Fill;
                 Controls.Add(web);
+                ActiveControl = web;                   // the keys go to the page (Ctrl+V pastes the emailed code)
                 Show();
                 WebHost.Front(this);
                 watchdog = new System.Windows.Forms.Timer();
                 watchdog.Interval = 20000;
-                watchdog.Tick += delegate { WebHost.Die("claw signin: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Tick += delegate { if (!closing) WebHost.Die("claw signin: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
                 watchdog.Start();
                 // the session lives in this folder only: it is deleted when the window is gone
                 state = "creating the web view environment";
@@ -3170,11 +3222,14 @@ namespace KeyCondom
                 };
                 WebHost.Trace("navigate to " + url);
                 core.Navigate(url);
+                web.Focus();
                 string want = Environment.GetEnvironmentVariable("KEYCONDOM_TEST_PRESS");
                 if (!string.IsNullOrEmpty(want)) Press(want);
             }
             catch (Exception ex)
             {
+                // the window was closed while the web view was starting: a normal close (the form says "closed", exit 1)
+                if (closing || IsDisposed) return;
                 WebHost.Die("claw signin: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
             }
         }
@@ -3218,6 +3273,7 @@ namespace KeyCondom
                 PopupForm p = new PopupForm();
                 WebHost.Place(p, 500, 680);
                 p.Controls.Add(p.web);
+                p.ActiveControl = p.web;
                 popups.Add(p);
                 p.FormClosed += delegate { popups.Remove(p); };     // a person who closes it does not end the sign-in
                 p.Show();

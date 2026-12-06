@@ -779,6 +779,38 @@ def app_height_expected(w, sc):
     return (work.bottom - work.top) >= 790 * sc + chrome, chrome
 
 
+def size_check(w, lw, lh, label):
+    """Addendum 2 item 1 for any window of the program: the exact client size (lw x lh logical pixels) when the work
+    area allows it (height plus caption and frame, measured as outer rect minus client rect); otherwise the width is
+    kept, the client is shorter, and the whole window is inside the work area."""
+    sc = scale_of(w)
+    work = work_area()
+    l, t, r, b = w["rect"]
+    chrome = (b - t) - w["ch"]
+    full = (work.bottom - work.top) >= lh * sc + chrome
+    info = "client %d x %d at DPI factor %.2f, caption and frame %d px, %s" % (w["cw"], w["ch"], sc, chrome, screen_text())
+    if full:
+        check(abs(w["cw"] - lw * sc) <= 2 and abs(w["ch"] - lh * sc) <= 2,
+              "%s: the work area is tall enough, so the client size is %d x %d logical pixels (%s)" % (label, lw, lh, info))
+    else:
+        check(abs(w["cw"] - lw * sc) <= 2 and 0 < w["ch"] < lh * sc,
+              "%s: small screen: the client keeps the width %d and is shorter than %d logical pixels (%s)" % (label, lw, lh, info))
+        check(l >= work.left - 8 and t >= work.top - 8 and r <= work.right + 8 and b <= work.bottom + 8,
+              "%s: small screen: the whole window is inside the work area (window %d,%d,%d,%d; %s)" % (label, l, t, r, b, screen_text()))
+    return full
+
+
+def click_at(x, y):
+    """One real left click of the mouse at a screen position."""
+    u = ctypes.windll.user32
+    u.SetCursorPos(int(x), int(y))
+    time.sleep(0.15)
+    u.mouse_event(0x0002, 0, 0, 0, 0)       # MOUSEEVENTF_LEFTDOWN
+    time.sleep(0.05)
+    u.mouse_event(0x0004, 0, 0, 0, 0)       # MOUSEEVENTF_LEFTUP
+    time.sleep(0.3)
+
+
 def app():
     """claw.exe app: window geometry, picture of every screen, closing, no runtime, user data folder."""
     if not need_claw():
@@ -1115,7 +1147,7 @@ def signin():
         check(w is not None, "signin: a window titled 'Sign in with publik' opens")
         if w:
             sc = scale_of(w)
-            check(abs(w["cw"] - 480 * sc) <= 2 and abs(w["ch"] - 720 * sc) <= 2, "signin: client size 480 x 720 logical (%d x %d at %.2f)" % (w["cw"], w["ch"], sc))
+            size_check(w, 480, 720, "signin")
             check(bool(w["style"] & 0x00040000), "signin: the window is resizable")
             work = wt.RECT()
             ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(work), 0)
@@ -1156,7 +1188,7 @@ def signin():
             check(pop is not None, "signin popup (%s): KEYCONDOM_TEST_PRESS opens a second window titled 'Sign in with publik'" % kind)
             if pop:
                 sc = scale_of(pop)
-                check(abs(pop["cw"] - 500 * sc) <= 2 and abs(pop["ch"] - 680 * sc) <= 2, "signin popup (%s): client size 500 x 680 logical (%d x %d)" % (kind, pop["cw"], pop["ch"]))
+                size_check(pop, 500, 680, "signin popup (%s)" % kind)
                 hit = wait_for(lambda: org.seen("/embed/pop-auto" if selfclose else "/embed/pop-stay"), 10)
                 check(bool(hit) and "kcsess=fake1" in hit[-1]["cookie"], "signin popup (%s): it shares the session of the main window (cookie sent)" % kind)
                 if selfclose:
@@ -1181,6 +1213,12 @@ def signin():
             info = claw_json("rect") or {}
             check((info.get("front") or {}).get("pid") == p.pid, "signin: the window is brought to the front")
             claw("clipset", data=b"482913")
+            # as a person does: click once inside the input field of the page (it is at the top left of the page,
+            # 300 x 40 logical pixels after the 8 px page margin), then paste
+            sc = scale_of(w)
+            click_at(w["cx"] + 158 * sc, w["cy"] + 28 * sc)
+            info = claw_json("rect") or {}
+            check((info.get("front") or {}).get("pid") == p.pid, "signin: the window is in front after the click")
             claw("pastekey")
             got = wait_for(lambda: [x for x in org.recs if "len=6" in x], 8)
             claw("clipclear")

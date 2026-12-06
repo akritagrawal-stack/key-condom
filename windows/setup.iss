@@ -56,6 +56,8 @@ Filename: "{app}\keycondom.exe"; Parameters: "path --add"; Flags: runhidden wait
 Filename: "{app}\claw.exe"; Parameters: "open"; WorkingDir: "{app}"; Description: "Set up Key Condom (sign in and add it to your agent)"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
+; first: delete keys with an expiry pending, clear a matching clipboard, and end running workers so keycondom.exe is not open
+Filename: "{app}\keycondom.exe"; Parameters: "_stop"; Flags: runhidden waituntilterminated; RunOnceId: "KeyCondomStop"
 ; while keycondom.exe is still there: take the folder of the command out of the PATH of the user (only that one entry)
 Filename: "{app}\keycondom.exe"; Parameters: "path --remove"; Flags: runhidden waituntilterminated; RunOnceId: "KeyCondomPathRemove"
 ; then the command file keycondom.cmd (in the default place; the [Code] part below also does the place of KEYCONDOM_HOME)
@@ -65,8 +67,8 @@ Filename: "{cmd}"; Parameters: "/C del /F /Q ""{%USERPROFILE}\.keycondom\bin\key
 Type: files; Name: "{%USERPROFILE}\.keycondom\bin\keycondom.cmd"
 
 [Code]
-// Remove the command file keycondom.cmd in the folder of KEYCONDOM_HOME (if set) and in the default folder. The stored keys
-// and the skill files stay, as before.
+// Remove the command file keycondom.cmd in the folder of KEYCONDOM_HOME (if set) and in the default folder.
+// .keycondom (index.json without the expired keys, publik.json) and the skill files stay, as before.
 procedure RemoveCommandFile(Home: String);
 begin
   if Home <> '' then

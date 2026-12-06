@@ -98,12 +98,13 @@ class Env:
         env.update(extra)
         self.env = env
 
-    def kc(self, *args, timeout=60, **env):
+    def kc(self, *args, timeout=60, input=None, **env):
         e = dict(self.env)
         e.update(env)
+        kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
         return subprocess.run([sys.executable, str(self.prog / "keycondom.py"), *args], env=e,
                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout, stdin=subprocess.DEVNULL)
+                              timeout=timeout, **kw)
 
     def kc_json(self, *args, **kw):
         r = self.kc(*args, **kw)
@@ -1375,6 +1376,60 @@ class PublikTests(unittest.TestCase):
         self.assertIn(["app"], e.claw_log())
         time.sleep(1.5)
         self.assertLessEqual(self.srv.count("GET", "/api/v1/wallet"), 1, "onboard must not start when the app window ended with 0")
+
+
+# ---------------------------------------------------------------- R11.1 _stop
+
+class StopTests(unittest.TestCase):
+    def test_stop_exits_zero_with_no_output_when_empty(self):
+        e = Env(self)
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+
+    def test_stop_is_not_shown_in_help(self):
+        e = Env(self)
+        r = e.kc("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("_stop", r.stdout + r.stderr)
+
+    def test_stop_works_when_signed_out_with_app_token(self):
+        e = Env(self, PUBLIK_APP_TOKEN="pat_fake", PUBLIK_TELEMETRY="off")
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+
+    @unittest.skipUnless(WIN, "storing a key on macOS uses the real Keychain and this harness has no fake keychain")
+    def test_stop_deletes_key_with_pending_expiry(self):
+        e = Env(self)
+        self.addCleanup(e.kc, "_stop")
+        fake_key = "sk-test-FAKE-0000"
+        r = e.kc("grab", "--stdin", "--prefix", "sk-", "kc_parity_stop", input=fake_key + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(fake_key, r.stdout + r.stderr)
+        idx = e.kch / "index.json"
+        self.assertTrue(idx.exists(), "index.json was not created by grab")
+        self.assertIn("kc_parity_stop", idx.read_text(encoding="utf-8"))
+        rl = e.kc("list")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertIn("kc_parity_stop", rl.stdout)
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        rl = e.kc("list")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertNotIn("kc_parity_stop", rl.stdout)
+        if idx.exists():
+            self.assertNotIn("kc_parity_stop", idx.read_text(encoding="utf-8"))
+        store = e.kch / "store"
+        self.assertTrue(not store.exists() or not any(store.iterdir()), "store still holds a key file after _stop")
+        r2 = e.kc("_stop")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout, "")
+        self.assertEqual(r2.stderr, "")
 
 
 class NotReachable(unittest.TestCase):

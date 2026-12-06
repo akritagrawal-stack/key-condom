@@ -1449,9 +1449,122 @@ def silent(exe, *args):
     return subprocess.run([str(exe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", *args], timeout=300).returncode
 
 
+class FakePublik:
+    """Minimal claimed publik server on 127.0.0.1 so the installed keycondom.exe can grab and list keys."""
+
+    def __init__(self):
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def body_json(self):
+                n = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                try:
+                    return json.loads(raw.decode() or "{}")
+                except ValueError:
+                    return {}
+
+            def do_POST(self):
+                body = self.body_json()
+                req_path = self.path.split("?")[0]
+                if req_path == "/api/v1/installs":
+                    return self.reply(201, {"key": "pk_fake_0000", "base_url": outer.origin + "/api/v1",
+                                            "install_id": body.get("install_id", "x"),
+                                            "claim_url": outer.origin + "/claim/ABCD-1234",
+                                            "embed_url": outer.origin + "/embed/claim/ABCD-1234"})
+                self.reply(200, {})
+
+            def do_GET(self):
+                req_path = self.path.split("?")[0]
+                if req_path == "/api/v1/wallet":
+                    return self.reply(200, {"claim_state": "claimed", "claim_url": outer.origin + "/claim/ABCD-1234",
+                                            "embed_url": outer.origin + "/embed/claim/ABCD-1234",
+                                            "account": {"handle": "tester"}})
+                self.reply(200, {})
+
+            do_PUT = do_POST
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.origin = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def canon_path(p):
+    try:
+        return os.path.normcase(os.path.realpath(str(p)))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(p)))
+
+
+def win_processes():
+    """Running processes (ProcessId, ExecutablePath, CommandLine) via PowerShell Get-CimInstance Win32_Process."""
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process | "
+          "Select-Object ProcessId,ExecutablePath,CommandLine | "
+          "ConvertTo-Json -Compress")
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **QUIET
+    )
+    if r.returncode != 0:
+        print("Get-CimInstance Win32_Process failed:", r.returncode, r.stderr.strip()[:300], flush=True)
+        return None
+    raw = r.stdout.strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        print("Get-CimInstance Win32_Process bad JSON:", raw[:300], flush=True)
+        return None
+    if isinstance(data, dict):
+        return [data]
+    return data if isinstance(data, list) else []
+
+
+def inside_dir(proc_exe, folder_canon):
+    if not proc_exe:
+        return False
+    ap = canon_path(proc_exe)
+    ad = folder_canon.rstrip("\\/")
+    return ap == ad or ap.startswith(ad + "\\") or ap.startswith(ad + "/")
+
+
+def reap_workers(exe_canon):
+    """Return running _reap worker processes of exe_canon, or None if the process query failed."""
+    procs = win_processes()
+    if procs is None:
+        return None
+    out = []
+    for p in procs:
+        if not isinstance(p, dict):
+            continue
+        pe = p.get("ExecutablePath")
+        cmd = p.get("CommandLine") or ""
+        if pe and canon_path(pe) == exe_canon and re.search(r'(?:^|\s)["\']?_reap["\']?(?:\s|$)', cmd):
+            out.append(p)
+    return out
+
+
 def path():
     """After a silent install: the .cmd file, the PATH entry once, a new cmd.exe finds keycondom, a second install keeps
-    one entry, refresh of the installed program, uninstall removes the entry and keeps the others."""
+    one entry, refresh of the installed program, R11 _stop and uninstall while an expiry worker runs."""
     if not (os.environ.get("GITHUB_ACTIONS") or os.environ.get("KC_ALLOW_UNINSTALL")):
         sys.exit("path: this mode reinstalls and uninstalls Key Condom and edits the user PATH. Run it on the CI runner, "
                  "or set KC_ALLOW_UNINSTALL=1 on a computer where that is fine.")
@@ -1459,13 +1572,21 @@ def path():
     prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Key Condom"
     exe, unins = prog / "keycondom.exe", prog / "unins000.exe"
     home = Path(os.environ["USERPROFILE"])
-    bindir = home / ".keycondom" / "bin"
+    kch = home / ".keycondom"
+    bindir = kch / "bin"
     cmd = bindir / "keycondom.cmd"
+    index_file = kch / "index.json"
+    publik_file = kch / "publik.json"
+    publik_existed = publik_file.exists()
+    pub = None
+    stop_env = dict(os.environ, PUBLIK_ORIGIN="http://127.0.0.1:9", PUBLIK_TELEMETRY="off")
+    stop_env.pop("KEYCONDOM_HOME", None)
+    stop_env.pop("PUBLIK_APP_TOKEN", None)
     WORK.mkdir(parents=True, exist_ok=True)
     saved = reg_read()
     (WORK / "path-backup.json").write_text(json.dumps({"value": saved[0], "type": saved[1]} if saved else None))
     print("the user PATH is saved in", WORK / "path-backup.json", "and put back at the end")
-    sentinel_dirs = [home / ".keycondom", home / ".claude" / "skills" / "key-condom"]
+    sentinel_dirs = [kch, home / ".claude" / "skills" / "key-condom"]
     made = [d for d in sentinel_dirs if not d.exists()]
     try:
         check(installer.exists(), "the installer exists (%s)" % installer)
@@ -1489,8 +1610,8 @@ def path():
         w = subprocess.run(["cmd", "/d", "/c", "where keycondom"], env=fresh_env(), capture_output=True, text=True, timeout=30)
         check(w.returncode == 0 and "keycondom.cmd" in w.stdout.lower(), "'where keycondom' in a new terminal names keycondom.cmd")
         # sentinels that uninstall must leave alone
-        (home / ".keycondom").mkdir(parents=True, exist_ok=True)
-        (home / ".keycondom" / "kc-test-sentinel.txt").write_text("keep")
+        kch.mkdir(parents=True, exist_ok=True)
+        (kch / "kc-test-sentinel.txt").write_text("keep")
         (home / ".claude" / "skills" / "key-condom").mkdir(parents=True, exist_ok=True)
         (home / ".claude" / "skills" / "key-condom" / "kc-test-sentinel.txt").write_text("keep")
 
@@ -1529,6 +1650,57 @@ def path():
         check("stale" not in c and "keycondom.exe" in c and str(exe).lower() in c.replace("%localappdata%", os.environ["LOCALAPPDATA"].lower()),
               "R8.3: the .cmd file is rewritten to point at the installed keycondom.exe")
 
+        # R11.1 direct _stop check on a grabbed fake key, then R11.2 grab before uninstall
+        prog_canon = canon_path(prog)
+        exe_canon = canon_path(exe)
+        pub = FakePublik()
+        grab_env = dict(os.environ, PUBLIK_ORIGIN=pub.origin, PUBLIK_TELEMETRY="off")
+        grab_env.pop("KEYCONDOM_HOME", None)
+        grab_env.pop("PUBLIK_APP_TOKEN", None)
+
+        fake_stop = "sk-test-FAKE-0001"
+        r = subprocess.run([str(exe), "grab", "--stdin", "--prefix", "sk-", "kc_r11_stop"],
+                           input=fake_stop + "\n", env=grab_env, capture_output=True, text=True, timeout=60, **QUIET)
+        print("grab kc_r11_stop:", r.returncode, r.stdout.strip()[:200], r.stderr.strip()[:200], flush=True)
+        check(r.returncode == 0 and fake_stop not in r.stdout + r.stderr,
+              "R11.1: grab --stdin stores a fake key without printing it (exit %s)" % r.returncode)
+        workers = wait_for(lambda: reap_workers(exe_canon) or [], 5, 0.3)
+        check(bool(workers), "R11.1: a _reap worker of the installed keycondom.exe is running after grab (%d)" % len(workers))
+        idx_before = index_file.read_text(encoding="utf-8", errors="replace") if index_file.exists() else ""
+        check(index_file.exists() and "kc_r11_stop" in idx_before, "R11.1: index.json lists the grabbed fake key before _stop")
+
+        r = subprocess.run([str(exe), "_stop"], env=stop_env, capture_output=True, text=True, timeout=30, **QUIET)
+        print("_stop:", r.returncode, repr(r.stdout[:120]), repr(r.stderr[:120]), flush=True)
+        check(r.returncode == 0, "R11.1: keycondom.exe _stop exits 0 (exit %s)" % r.returncode)
+        check(r.stdout == "" and r.stderr == "", "R11.1: keycondom.exe _stop prints nothing on success")
+        rl = subprocess.run([str(exe), "list"], env=grab_env, capture_output=True, text=True, timeout=60, **QUIET)
+        check(rl.returncode == 0 and "kc_r11_stop" not in rl.stdout,
+              "R11.1: the fake key is gone from 'keycondom list' after _stop (exit %s)" % rl.returncode)
+        idx_after = index_file.read_text(encoding="utf-8", errors="replace") if index_file.exists() else ""
+        check("kc_r11_stop" not in idx_after, "R11.1: the fake key is gone from index.json after _stop")
+
+        def no_reap():
+            w_ = reap_workers(exe_canon)
+            return w_ is not None and len(w_) == 0
+
+        check(wait_for(no_reap, 10, 0.3), "R11.1: no _reap worker of the installed keycondom.exe is left within 10 seconds")
+        r2 = subprocess.run([str(exe), "_stop"], env=stop_env, capture_output=True, text=True, timeout=30, **QUIET)
+        check(r2.returncode == 0 and r2.stdout == "" and r2.stderr == "",
+              "R11.1: a second _stop with nothing to do exits 0 with empty output (exit %s)" % r2.returncode)
+
+        # grab a fake key right before uninstall so an active _reap worker holds keycondom.exe open
+        fake_unins = "sk-test-FAKE-0002"
+        r = subprocess.run([str(exe), "grab", "--stdin", "--prefix", "sk-", "kc_r11_unins"],
+                           input=fake_unins + "\n", env=grab_env, capture_output=True, text=True, timeout=60, **QUIET)
+        print("grab kc_r11_unins:", r.returncode, r.stdout.strip()[:200], r.stderr.strip()[:200], flush=True)
+        check(r.returncode == 0 and fake_unins not in r.stdout + r.stderr,
+              "R11.2: grab --stdin stores a fake key before uninstall without printing it (exit %s)" % r.returncode)
+        workers = wait_for(lambda: reap_workers(exe_canon) or [], 5, 0.3)
+        check(bool(workers), "R11.2: a _reap worker of the installed keycondom.exe is running before uninstall (%d)" % len(workers))
+        if not publik_file.exists():
+            publik_file.write_text('{"fake": "publik-sentinel"}\n', encoding="utf-8")
+        publik_before = publik_file.read_bytes()
+
         # uninstall
         before = reg_read()
         check(unins.exists(), "the uninstaller exists (%s)" % unins)
@@ -1540,11 +1712,36 @@ def path():
               "R7.3: every other PATH entry is as it was")
         check(before is not None and after is not None and before[1] == after[1], "R7.3: the value type is kept")
         check(not cmd.exists(), "R7.3: keycondom.cmd is removed")
-        check((home / ".keycondom" / "kc-test-sentinel.txt").exists(), "R7.3: the keys folder is left alone")
+        check((kch / "kc-test-sentinel.txt").exists(), "R7.3: the keys folder is left alone")
         check((home / ".claude" / "skills" / "key-condom" / "kc-test-sentinel.txt").exists(), "R7.3: the skill files are left alone")
         check(not exe.exists(), "the program is gone after the uninstall")
+        wait_for(lambda: not prog.exists(), 10, 0.2)
+        check(not prog.exists(), "R11.2: the install folder does not exist at all after uninstall (%s)" % prog)
+        procs = win_processes()
+        stray = [p for p in procs if isinstance(p, dict) and inside_dir(p.get("ExecutablePath"), prog_canon)] if procs is not None else None
+        check(stray == [], "R11.2: no process whose executable path is inside the install folder is running (%s)" % stray)
+        idx_unins = index_file.read_text(encoding="utf-8", errors="replace") if index_file.exists() else ""
+        idx_ok = True
+        if index_file.exists():
+            try:
+                json.loads(idx_unins)
+            except ValueError:
+                idx_ok = False
+        check(idx_ok and "kc_r11_unins" not in idx_unins and "kc_r11_stop" not in idx_unins,
+              "R11.2: index.json does not list the fake keys after uninstall")
+        check(publik_file.exists() and publik_file.read_bytes() == publik_before,
+              "R11.2: publik settings are untouched after uninstall")
     finally:
-        for f in (home / ".keycondom" / "kc-test-sentinel.txt", home / ".claude" / "skills" / "key-condom" / "kc-test-sentinel.txt"):
+        if pub is not None:
+            pub.close()
+        if exe.exists():
+            try:
+                subprocess.run([str(exe), "_stop"], env=stop_env, capture_output=True, timeout=20, **QUIET)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not publik_existed:
+            publik_file.unlink(missing_ok=True)
+        for f in (kch / "kc-test-sentinel.txt", home / ".claude" / "skills" / "key-condom" / "kc-test-sentinel.txt"):
             f.unlink(missing_ok=True)
         for d in reversed(made):
             try:

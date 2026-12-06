@@ -1036,6 +1036,260 @@ def cmd_wipe(a):
     print(f"Deleted {len(names)} key(s).")
 
 
+def _norm_path(p):
+    import ntpath
+    s = str(p or "").strip().strip('"')
+    if not s:
+        return ""
+    if WIN:
+        s = s.replace("/", "\\")
+        try:
+            if os.path.exists(s):
+                s = str(Path(s).resolve())
+        except Exception:
+            pass
+        if s.startswith("\\\\?\\"):
+            s = s[4:]
+        return ntpath.normpath(s).casefold()
+    try:
+        return str(Path(s).resolve())
+    except Exception:
+        return os.path.abspath(s)
+
+
+def _win_argv(cmd):
+    """Split a Windows command line into arguments, keeping path backslashes intact."""
+    args, cur, quote, bs, in_tok = [], [], False, 0, False
+    for ch in cmd or "":
+        if ch == "\\":
+            bs += 1
+            in_tok = True
+        elif ch == '"':
+            cur.append("\\" * (bs // 2))
+            if bs % 2 == 0:
+                quote = not quote
+            else:
+                cur.append('"')
+            bs = 0
+            in_tok = True
+        elif ch in (" ", "\t") and not quote:
+            if bs:
+                cur.append("\\" * bs)
+                bs = 0
+            if in_tok:
+                args.append("".join(cur))
+                cur, in_tok = [], False
+        else:
+            if bs:
+                cur.append("\\" * bs)
+                bs = 0
+            cur.append(ch)
+            in_tok = True
+    if bs:
+        cur.append("\\" * bs)
+    if in_tok:
+        args.append("".join(cur))
+    return args
+
+
+def _workers(timeout=8.0):
+    """Running (_reap, _clipclear) workers of this program for this user: [(pid, kind, digest), ...], plus Windows claw daemon pids."""
+    me = os.getpid()
+    me_exes = {_norm_path(sys.executable)}
+    if not FROZEN:
+        me_exes.add(_norm_path(getattr(sys, "_base_executable", sys.executable)))
+    me_script = None if FROZEN else _norm_path(__file__)
+    workers, claw_pids = [], set()
+    if WIN:
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                 "ConvertTo-Json -InputObject @(Get-CimInstance Win32_Process|"
+                 "Select-Object ProcessId,ExecutablePath,CommandLine) -Compress"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **QUIET)
+            raw = r.stdout.decode("utf-8", errors="replace").strip()
+            items = json.loads(raw) if raw else []
+            if isinstance(items, dict):
+                items = [items]
+        except Exception:
+            items = []
+        claw_exe = _norm_path(CLAW) if CLAW.exists() else ""
+        for it in items:
+            try:
+                pid = int(it.get("ProcessId") or 0)
+            except Exception:
+                continue
+            if not pid or pid == me:
+                continue
+            argv = _win_argv(it.get("CommandLine") or "")
+            exe = _norm_path(it.get("ExecutablePath") or (argv[0] if argv else ""))
+            arg0 = _norm_path(argv[0]) if argv else ""
+            if claw_exe and (exe == claw_exe or arg0 == claw_exe) and len(argv) >= 2 and argv[1] == "daemon":
+                claw_pids.add(pid)
+                continue
+            if exe not in me_exes and arg0 not in me_exes:
+                continue
+            if FROZEN:
+                if len(argv) < 2 or argv[1] not in ("_reap", "_clipclear"):
+                    continue
+                rest = argv[1:]
+            else:
+                if len(argv) < 3 or _norm_path(argv[1]) != me_script or argv[2] not in ("_reap", "_clipclear"):
+                    continue
+                rest = argv[2:]
+            digest = rest[1].lower() if rest[0] == "_clipclear" and len(rest) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", rest[1]) else None
+            workers.append((pid, rest[0], digest))
+        return workers, claw_pids
+
+    r = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        m = re.match(r"^\s*(\d+)\s+(.+)$", line)
+        if not m:
+            continue
+        pid, cmd = int(m.group(1)), m.group(2).strip()
+        if pid == me:
+            continue
+        for hit in re.finditer(r"\s+(_reap|_clipclear)(?=\s|$)", cmd):
+            prefix = cmd[:hit.start()].strip()
+            rest = cmd[hit.start():].split()
+            ok = False
+            if FROZEN:
+                ok = _norm_path(prefix) in me_exes
+            elif _norm_path(prefix) == me_script:
+                ok = True
+            else:
+                for sp in re.finditer(r"\s+", prefix):
+                    py_p, sc_p = prefix[:sp.start()].strip(), prefix[sp.end():].strip()
+                    py_clean = py_p.strip('"')
+                    if _norm_path(sc_p) == me_script and (
+                        _norm_path(py_p) in me_exes
+                        or py_clean in ("python", "python3")
+                        or (os.path.isfile(py_clean) and Path(py_clean).name.lower().startswith("python"))
+                    ):
+                        ok = True
+                        break
+            if ok:
+                digest = rest[1].lower() if rest[0] == "_clipclear" and len(rest) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", rest[1]) else None
+                workers.append((pid, rest[0], digest))
+                break
+    return workers, claw_pids
+
+
+def _k32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.TerminateProcess.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.GetExitCodeProcess.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    return k, wintypes
+
+
+def _pid_alive(pid):
+    if WIN:
+        import ctypes
+        if not hasattr(ctypes, "windll"):
+            return False
+        k, wintypes = _k32()
+        h = k.OpenProcess(0x00100000, False, pid)
+        if h:
+            res = k.WaitForSingleObject(h, 0)
+            k.CloseHandle(h)
+            return res == 0x102
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = wintypes.DWORD()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok and code.value == 259)
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    s = r.stdout.strip()
+    return bool(s) and not s.startswith("Z")
+
+
+def _end_pid(pid):
+    if pid == os.getpid():
+        return False
+    if WIN:
+        import ctypes
+        if hasattr(ctypes, "windll"):
+            k, _ = _k32()
+            h = k.OpenProcess(0x0001, False, pid)
+            if not h:
+                return False
+            ok = k.TerminateProcess(h, 1)
+            k.CloseHandle(h)
+            return bool(ok) or _pid_alive(pid)
+        return subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                              stdin=subprocess.DEVNULL, capture_output=True, **QUIET).returncode == 0
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def cmd_stop():
+    """Delete keys with an expiry pending, clear a matching clipboard, and end worker processes."""
+    import signal
+    deadline = time.monotonic() + 10.0
+    for name, e in list(load_index().items()):
+        if not isinstance(e, dict) or e.get("ttl") is not None:
+            drop(name)
+    workers, claw_pids = _workers(max(1.0, deadline - time.monotonic()))
+    digests = {d for _, kind, d in workers if kind == "_clipclear" and d}
+    if digests:
+        try:
+            if sha(clip_get()) in digests:
+                clip_set("")
+        except Exception:
+            pass
+    wait_pids = {pid for pid, _, _ in workers if _end_pid(pid)}
+    quit_file = None
+    if WIN and (claw_pids or daemon_alive()):
+        try:
+            (SPOOL / "in").mkdir(mode=0o700, parents=True, exist_ok=True)
+            for f in list((SPOOL / "in").glob("*.json")):
+                f.unlink(missing_ok=True)
+            cid = str(time.time_ns())
+            tmp = SPOOL / "in" / f".{cid}.tmp"
+            tmp.write_text(json.dumps({"id": cid, "op": "quit"}))
+            quit_file = SPOOL / "in" / f"{cid}.json"
+            os.replace(tmp, quit_file)
+        except OSError:
+            pass
+    kill_at, killed = time.monotonic() + 0.5, False
+    while time.monotonic() < deadline:
+        wait_pids = {pid for pid in wait_pids if _pid_alive(pid)}
+        claw_pids = {pid for pid in claw_pids if _pid_alive(pid)}
+        if not wait_pids and not claw_pids and not (WIN and quit_file and daemon_alive()):
+            break
+        if not WIN and wait_pids and not killed and time.monotonic() >= kill_at:
+            for pid in list(wait_pids):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            killed = True
+        time.sleep(0.03)
+    if quit_file:
+        quit_file.unlink(missing_ok=True)
+
+
 def internal(argv):
     if argv[0] == "_reap":
         name, created, ttl = argv[1], float(argv[2]), float(argv[3])
@@ -1048,12 +1302,14 @@ def internal(argv):
         time.sleep(seconds)
         if sha(clip_get()) == digest:
             clip_set("")
+    elif argv[0] == "_stop":
+        cmd_stop()
 
 
 def main():
     if sys.platform not in ("darwin", "win32"):
         die("Key Condom runs on macOS and Windows only")
-    if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("_reap", "_clipclear", "_stop"):
         return internal(sys.argv[1:])
 
     p = argparse.ArgumentParser(

@@ -1610,6 +1610,12 @@ namespace KeyCondom
         public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID;
         public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct UNICODE_STRING
+    {
+        public ushort Length, MaximumLength;
+        public IntPtr Buffer;
+    }
 
     static class Native
     {
@@ -1647,6 +1653,7 @@ namespace KeyCondom
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
         [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] public static extern bool GetProcessTimes(IntPtr h, out long c, out long e, out long k, out long u);
+        [DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr buf, uint len, out uint need);
 
         /// Screen pixels everywhere: UI Automation gives physical pixels to a per-monitor-aware process.
         public static void MakeDpiAware()
@@ -2138,7 +2145,7 @@ namespace KeyCondom
 
     static class Procs
     {
-        static long Created(uint pid)
+        public static long Created(uint pid)
         {
             IntPtr h = Native.OpenProcess(0x1000, false, pid);
             if (h == IntPtr.Zero) return 0;
@@ -2146,6 +2153,34 @@ namespace KeyCondom
             bool ok = Native.GetProcessTimes(h, out c, out e, out k, out u);
             Native.CloseHandle(h);
             return ok ? c : 0;
+        }
+        public static string CommandLine(uint pid)
+        {
+            IntPtr h = Native.OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return null;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                uint size = 8192, need;
+                buf = Marshal.AllocHGlobal((int)size);
+                int st = Native.NtQueryInformationProcess(h, 60, buf, size, out need);
+                if (st != 0 && need > size && need <= 1048576)
+                {
+                    Marshal.FreeHGlobal(buf);
+                    buf = Marshal.AllocHGlobal((int)need);
+                    st = Native.NtQueryInformationProcess(h, 60, buf, need, out need);
+                }
+                if (st != 0) return null;
+                UNICODE_STRING u = (UNICODE_STRING)Marshal.PtrToStructure(buf, typeof(UNICODE_STRING));
+                if (u.Buffer == IntPtr.Zero || u.Length == 0) return "";
+                return Marshal.PtrToStringUni(u.Buffer, u.Length / 2);
+            }
+            catch (Exception) { return null; }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                Native.CloseHandle(h);
+            }
         }
         /// The pid and its parents, up to the root. A parent pid that is younger than its child is a new
         /// process with an old number: the chain stops there.
@@ -2659,9 +2694,10 @@ namespace KeyCondom
             lockFile = null;
         }
 
-        /// Delete the contents first (with retries up to about 8 seconds), then remove claw.lock and the folder last.
-        /// If any file stays locked past the retry window, leave claw.lock closed and unlocked so the next start sweeps it at once.
-        public static void DeleteDir(string dir)
+        /// Delete the contents first (with retries up to about 8 seconds), then remove claw.lock and the folder last,
+        /// and watch briefly so a late browser child cannot recreate it. If any file stays locked past the retry window,
+        /// leave claw.lock closed and unlocked so the next start sweeps it at once.
+        public static void DeleteDir(string dir, Action reap, Stopwatch total, bool watchLong)
         {
             if (string.IsNullOrEmpty(dir)) { ReleaseLock(); return; }
             Stopwatch sw = Stopwatch.StartNew();
@@ -2669,9 +2705,9 @@ namespace KeyCondom
             while (true)
             {
                 try { Application.DoEvents(); } catch (Exception) { }
-                if (!Directory.Exists(dir)) { ReleaseLock(); return; }
-                if (ClearContents(dir)) { cleared = true; break; }
-                if (sw.ElapsedMilliseconds >= 8000) break;
+                if (!Directory.Exists(dir) || ClearContents(dir)) { cleared = true; break; }
+                if (reap != null) { try { reap(); } catch (Exception) { } }
+                if (sw.ElapsedMilliseconds >= 8000 || (total != null && total.ElapsedMilliseconds >= 8500 && sw.ElapsedMilliseconds >= 1500)) break;
                 Thread.Sleep(100);
             }
             ReleaseLock();
@@ -2680,13 +2716,49 @@ namespace KeyCondom
                 LeaveUnlockedLock(dir);
                 return;
             }
+            bool removed = false;
             for (int i = 0; i < 20; i++)
             {
                 try { Application.DoEvents(); } catch (Exception) { }
-                if (RemoveLockAndDir(dir)) return;
+                if (ClearContents(dir) && RemoveLockAndDir(dir)) { removed = true; break; }
+                if (reap != null) { try { reap(); } catch (Exception) { } }
                 Thread.Sleep(50);
             }
-            LeaveUnlockedLock(dir);
+            if (!removed)
+            {
+                LeaveUnlockedLock(dir);
+                return;
+            }
+            int watchMs = watchLong ? 400 : 300;
+            Stopwatch watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < watchMs)
+            {
+                Thread.Sleep(50);
+                try { Application.DoEvents(); } catch (Exception) { }
+                if (reap != null) { try { reap(); } catch (Exception) { } }
+                if (!Directory.Exists(dir)) continue;
+                removed = false;
+                for (int i = 0; i < 20; i++)
+                {
+                    try { Application.DoEvents(); } catch (Exception) { }
+                    if (ClearContents(dir) && RemoveLockAndDir(dir)) { removed = true; break; }
+                    if (reap != null) { try { reap(); } catch (Exception) { } }
+                    if (total != null && total.ElapsedMilliseconds >= 9500) break;
+                    Thread.Sleep(50);
+                }
+                if (!removed)
+                {
+                    LeaveUnlockedLock(dir);
+                    return;
+                }
+                if (total != null && total.ElapsedMilliseconds >= 9200) break;
+                watch = Stopwatch.StartNew();
+                watchMs = 300;
+            }
+            if (Directory.Exists(dir))
+            {
+                if (!(ClearContents(dir) && RemoveLockAndDir(dir))) LeaveUnlockedLock(dir);
+            }
         }
 
         /// The client area gets the size in logical pixels (scaled to the main screen) and the window sits in the middle of it.
@@ -2718,22 +2790,6 @@ namespace KeyCondom
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KEYCONDOM_WEBVIEW_TRACE"))) Out.Err("claw trace: " + line);
         }
 
-        /// The web view is stuck: say why in one line and end the process (70), so that nobody waits at an empty window.
-        public static void Die(string line, int code, string dataDir)
-        {
-            Out.Err(line);
-            ReleaseLock();
-            if (!string.IsNullOrEmpty(dataDir))
-            {
-                if (ClearContents(dataDir))
-                {
-                    if (!RemoveLockAndDir(dataDir)) LeaveUnlockedLock(dataDir);
-                }
-                else LeaveUnlockedLock(dataDir);
-            }
-            Environment.Exit(code);
-        }
-
         public static void Front(Form f)
         {
             try { f.TopMost = true; f.TopMost = false; f.Activate(); Native.ForceFront(f.Handle); } catch (Exception) { }
@@ -2746,14 +2802,53 @@ namespace KeyCondom
         public static string Version() { return CoreWebView2Environment.GetAvailableBrowserVersionString(null); }
     }
 
-    /// Tracks the browser process of one CoreWebView2Environment and waits for it to exit at close.
+    /// Tracks the browser processes of one CoreWebView2Environment and waits for them to exit at close.
     class WebShut
     {
+        struct EdgeProc
+        {
+            public int Pid, ParentPid;
+            public long Created;
+        }
+
+        readonly string folderTag;
+        readonly int mePid;
+        readonly long meCreated;
+        readonly HashSet<int> knownPids = new HashSet<int>();
+        readonly Dictionary<int, long> knownCreated = new Dictionary<int, long>();
         CoreWebView2Environment env;
         Process proc;
         int pid;
         bool prepared;
+        bool controllerStarted;
         volatile bool exited;
+
+        public WebShut(string dataDir)
+        {
+            folderTag = string.IsNullOrEmpty(dataDir) ? null : Path.GetFileName(dataDir.TrimEnd('\\', '/'));
+            try
+            {
+                mePid = Process.GetCurrentProcess().Id;
+                meCreated = Procs.Created((uint)mePid);
+            }
+            catch (Exception) { }
+        }
+
+        void Remember(int id, long created)
+        {
+            if (id <= 0) return;
+            if (created == 0) created = Procs.Created((uint)id);
+            lock (knownPids)
+            {
+                knownPids.Add(id);
+                if (created != 0 && !knownCreated.ContainsKey(id)) knownCreated[id] = created;
+            }
+        }
+
+        public void MarkControllerStarting()
+        {
+            controllerStarted = true;
+        }
 
         public void Attach(CoreWebView2Environment e)
         {
@@ -2763,7 +2858,12 @@ namespace KeyCondom
             {
                 e.BrowserProcessExited += delegate (object s, CoreWebView2BrowserProcessExitedEventArgs a)
                 {
-                    if (a.BrowserProcessId != 0) pid = (int)a.BrowserProcessId;
+                    if (a.BrowserProcessId != 0)
+                    {
+                        int id = (int)a.BrowserProcessId;
+                        pid = id;
+                        Remember(id, 0);
+                    }
                     exited = true;
                 };
             }
@@ -2776,9 +2876,141 @@ namespace KeyCondom
             try
             {
                 if (w.CoreWebView2 != null && w.CoreWebView2.BrowserProcessId != 0)
-                    pid = (int)w.CoreWebView2.BrowserProcessId;
+                {
+                    int id = (int)w.CoreWebView2.BrowserProcessId;
+                    pid = id;
+                    Remember(id, 0);
+                }
             }
             catch (Exception) { }
+        }
+
+        List<int> ScanProcesses()
+        {
+            List<EdgeProc> edges = new List<EdgeProc>();
+            try
+            {
+                IntPtr snap = Native.CreateToolhelp32Snapshot(2, 0);
+                if (snap != IntPtr.Zero && snap != new IntPtr(-1))
+                {
+                    try
+                    {
+                        PROCESSENTRY32 e = new PROCESSENTRY32();
+                        e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                        if (Native.Process32FirstW(snap, ref e))
+                        {
+                            do
+                            {
+                                if (string.Equals(e.szExeFile, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    EdgeProc ep = new EdgeProc();
+                                    ep.Pid = (int)e.th32ProcessID;
+                                    ep.ParentPid = (int)e.th32ParentProcessID;
+                                    ep.Created = Procs.Created(e.th32ProcessID);
+                                    edges.Add(ep);
+                                }
+                            }
+                            while (Native.Process32NextW(snap, ref e));
+                        }
+                    }
+                    finally { Native.CloseHandle(snap); }
+                }
+            }
+            catch (Exception) { }
+            List<int> alive = new List<int>();
+            if (edges.Count == 0) return alive;
+            lock (knownPids)
+            {
+                for (int i = 0; i < edges.Count; i++)
+                {
+                    EdgeProc ep = edges[i];
+                    if (ep.Pid <= 0) continue;
+                    if (knownPids.Contains(ep.Pid))
+                    {
+                        long prev;
+                        if (knownCreated.TryGetValue(ep.Pid, out prev) && prev != 0 && ep.Created != 0 && prev != ep.Created)
+                        {
+                            knownPids.Remove(ep.Pid);
+                            knownCreated.Remove(ep.Pid);
+                        }
+                        else
+                        {
+                            if (ep.Created != 0 && !knownCreated.ContainsKey(ep.Pid)) knownCreated[ep.Pid] = ep.Created;
+                            continue;
+                        }
+                    }
+                    bool match = mePid != 0 && ep.ParentPid == mePid && (meCreated == 0 || ep.Created == 0 || ep.Created >= meCreated);
+                    if (!match && !string.IsNullOrEmpty(folderTag))
+                    {
+                        string cmd = Procs.CommandLine((uint)ep.Pid);
+                        if (cmd != null && cmd.IndexOf(folderTag, StringComparison.OrdinalIgnoreCase) >= 0) match = true;
+                    }
+                    if (match)
+                    {
+                        knownPids.Add(ep.Pid);
+                        if (ep.Created != 0) knownCreated[ep.Pid] = ep.Created;
+                    }
+                }
+                bool added = true;
+                while (added)
+                {
+                    added = false;
+                    for (int i = 0; i < edges.Count; i++)
+                    {
+                        EdgeProc ep = edges[i];
+                        if (ep.Pid <= 0 || knownPids.Contains(ep.Pid) || !knownPids.Contains(ep.ParentPid)) continue;
+                        long pc;
+                        if (!knownCreated.TryGetValue(ep.ParentPid, out pc) || pc == 0 || ep.Created == 0 || ep.Created >= pc)
+                        {
+                            knownPids.Add(ep.Pid);
+                            if (ep.Created != 0) knownCreated[ep.Pid] = ep.Created;
+                            added = true;
+                        }
+                    }
+                }
+                for (int i = 0; i < edges.Count; i++)
+                    if (knownPids.Contains(edges[i].Pid)) alive.Add(edges[i].Pid);
+            }
+            return alive;
+        }
+
+        public void Scan()
+        {
+            ScanProcesses();
+        }
+
+        void KillPid(int id)
+        {
+            long want = 0;
+            lock (knownPids) { knownCreated.TryGetValue(id, out want); }
+            if (want != 0)
+            {
+                long now = Procs.Created((uint)id);
+                if (now == 0 || now != want) return;
+            }
+            Process p = null;
+            try
+            {
+                p = Process.GetProcessById(id);
+                if (string.Equals(p.ProcessName, "msedgewebview2", StringComparison.OrdinalIgnoreCase)) p.Kill();
+            }
+            catch (Exception) { }
+            finally { if (p != null) { try { p.Dispose(); } catch (Exception) { } } }
+        }
+
+        public void Reap(int waitMs)
+        {
+            List<int> alive = ScanProcesses();
+            if (alive.Count == 0) return;
+            foreach (int id in alive) KillPid(id);
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < waitMs)
+            {
+                try { Application.DoEvents(); } catch (Exception) { }
+                alive = ScanProcesses();
+                if (alive.Count == 0) return;
+                WaitGone(alive[0], 30);
+            }
         }
 
         /// Open a handle to the browser process while the web view is still alive, before Form.Close disposes it.
@@ -2787,6 +3019,7 @@ namespace KeyCondom
             if (pid == 0) Note(main);
             if (pid == 0 && extraWebs != null)
                 foreach (WebView2 w in extraWebs) if (pid == 0) Note(w);
+            if (pid != 0) Remember(pid, 0);
             if (prepared || pid == 0) return;
             prepared = true;
             if (exited) return;
@@ -2802,20 +3035,21 @@ namespace KeyCondom
             Process p = null;
             try { p = Process.GetProcessById(id); }
             catch (ArgumentException) { return true; }
-            catch (Exception) { Thread.Sleep(ms); return false; }
+            catch (Exception) { if (ms > 0) Thread.Sleep(ms); return false; }
             try { return p.WaitForExit(ms); }
-            catch (Exception) { Thread.Sleep(ms); return false; }
+            catch (Exception) { if (ms > 0) Thread.Sleep(ms); return false; }
             finally { try { p.Dispose(); } catch (Exception) { } }
         }
 
-        /// Hide the windows, dispose every WebView2 control and form, and wait up to about 5 seconds for the browser process.
-        public void Shutdown(Form host, WebView2 main, Form[] extraForms, WebView2[] extraWebs)
+        /// Hide the windows, dispose every WebView2 control and form, and wait for all browser processes of this folder to exit.
+        public void Shutdown(Form host, WebView2 main, Form[] extraForms, WebView2[] extraWebs, Stopwatch total, bool failed)
         {
             if (extraForms != null)
                 foreach (Form p in extraForms) { try { if (p != null && !p.IsDisposed) p.Hide(); } catch (Exception) { } }
             try { if (host != null && !host.IsDisposed) host.Hide(); } catch (Exception) { }
             try { Application.DoEvents(); } catch (Exception) { }
             Prepare(main, extraWebs);
+            bool everSaw = pid != 0 || exited || ScanProcesses().Count > 0;
             if (extraWebs != null)
                 foreach (WebView2 w in extraWebs) { try { if (w != null && !w.IsDisposed) w.Dispose(); } catch (Exception) { } }
             if (extraForms != null)
@@ -2836,32 +3070,47 @@ namespace KeyCondom
             try { if (host != null && !host.IsDisposed) host.Dispose(); } catch (Exception) { }
             try
             {
+                int limit = failed ? 1000 : 3500;
+                int unseenLimit = controllerStarted ? 600 : (env != null ? 150 : 100);
                 Stopwatch sw = Stopwatch.StartNew();
-                while (sw.ElapsedMilliseconds < 5000)
+                while (sw.ElapsedMilliseconds < limit && (total == null || total.ElapsedMilliseconds < 7500))
                 {
                     try { Application.DoEvents(); } catch (Exception) { }
+                    bool mainAlive = false;
                     if (proc != null)
                     {
-                        bool gone = false;
-                        try { gone = proc.WaitForExit(50); }
-                        catch (Exception) { gone = exited; if (!gone) Thread.Sleep(50); }
-                        if (gone) break;
+                        try { mainAlive = !proc.WaitForExit(30); }
+                        catch (Exception) { mainAlive = !exited; }
                     }
-                    else if (exited)
+                    else if (pid != 0 && !exited)
                     {
-                        if (pid != 0) WaitGone(pid, 500);
-                        break;
+                        mainAlive = !WaitGone(pid, 30);
                     }
-                    else if (pid != 0)
+                    List<int> alive = ScanProcesses();
+                    if (mainAlive || pid != 0 || exited || alive.Count > 0) everSaw = true;
+                    if (!mainAlive && alive.Count == 0)
                     {
-                        if (WaitGone(pid, 50)) break;
+                        if (everSaw)
+                        {
+                            Thread.Sleep(30);
+                            try { Application.DoEvents(); } catch (Exception) { }
+                            if (ScanProcesses().Count == 0) break;
+                        }
+                        else if (sw.ElapsedMilliseconds >= unseenLimit)
+                        {
+                            break;
+                        }
+                        else
+                        {
+                            Thread.Sleep(40);
+                        }
                     }
-                    else if (env == null || sw.ElapsedMilliseconds >= 200)
+                    else if (alive.Count > 0)
                     {
-                        break;
+                        WaitGone(alive[0], 40);
                     }
-                    else Thread.Sleep(50);
                 }
+                Reap(500);
                 try { Application.DoEvents(); } catch (Exception) { }
             }
             finally
@@ -3097,30 +3346,39 @@ namespace KeyCondom
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             AppForm f = new AppForm(page);
-            Application.ThreadException += delegate (object s, ThreadExceptionEventArgs e)
+            ThreadExceptionEventHandler onErr = delegate (object s, ThreadExceptionEventArgs e)
             {
-                Out.Err("claw app: " + e.Exception.GetType().Name + ": " + e.Exception.Message);
-                f.Code = 1;
-                Application.ExitThread();
+                f.Fail("claw app: " + e.Exception.GetType().Name + ": " + e.Exception.Message, 1);
             };
-            f.Begin();
-            Application.Run();
-            int code = f.Code;
-            f.Cleanup();
-            return code;
+            Application.ThreadException += onErr;
+            try
+            {
+                f.Begin();
+                if (!f.Exited) Application.Run();
+                return f.Code;
+            }
+            finally
+            {
+                Application.ThreadException -= onErr;
+                f.Cleanup();
+            }
         }
     }
 
     class AppForm : Form
     {
         readonly string page, dataDir, shotPath;
+        readonly WebShut shut;
         WebView2 web;
+        Task startup;
+        public bool Exited;
         public int Code;
 
         public AppForm(string page)
         {
             this.page = page;
             dataDir = WebHost.NewDataDir();
+            shut = new WebShut(dataDir);
             shotPath = Environment.GetEnvironmentVariable("KEYCONDOM_APP_SHOT");
             Text = "Key Condom";
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -3141,20 +3399,61 @@ namespace KeyCondom
 
         string state = "starting";
         System.Windows.Forms.Timer watchdog;
-        bool closing;
+        bool closing, earlyClose, failed, cleaned;
         CoreWebView2Environment env;
-        readonly WebShut shut = new WebShut();
+
+        bool HasPendingStartup()
+        {
+            return startup != null && !startup.IsCompleted;
+        }
+
+        void ExitLoop()
+        {
+            Exited = true;
+            Application.ExitThread();
+        }
+
+        /// The web view failed or is stuck: say why in one line, hide the window at once, and leave the loop so Cleanup runs.
+        public void Fail(string line, int code)
+        {
+            if (failed) return;
+            failed = true;
+            closing = true;
+            Code = code;
+            try { if (watchdog != null) watchdog.Stop(); } catch (Exception) { }
+            Out.Err(line);
+            try { Hide(); } catch (Exception) { }
+            Child.KillLogin();
+            ExitLoop();
+        }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (closing) { e.Cancel = true; return; }
             closing = true;
+            if (state != "page loaded") earlyClose = true;
+            try { if (watchdog != null) watchdog.Stop(); } catch (Exception) { }
+            try { Hide(); } catch (Exception) { }
+            if (HasPendingStartup())
+            {
+                earlyClose = true;
+                e.Cancel = true;
+                Child.KillLogin();
+                ExitLoop();
+                return;
+            }
             shut.Prepare(web, null);
             base.OnFormClosing(e);
         }
 
+        public void Begin()
+        {
+            startup = StartAsync();
+        }
+
         /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the
         /// process with 70 and one line that says where it stopped. (Missing files and no runtime were refused before, with 69.)
-        public async void Begin()
+        async Task StartAsync()
         {
             try
             {
@@ -3168,8 +3467,9 @@ namespace KeyCondom
                 WebHost.Front(this);
                 watchdog = new System.Windows.Forms.Timer();
                 watchdog.Interval = 20000;
-                watchdog.Tick += delegate { if (!closing) WebHost.Die("claw app: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Tick += delegate { if (!closing) Fail("claw app: the web view is not ready after 20 seconds (" + state + ")", 70); };
                 watchdog.Start();
+                if (closing || IsDisposed) return;
                 state = "creating the web view environment";
                 CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
                 options.AdditionalBrowserArguments = WebHost.BrowserArguments();
@@ -3177,6 +3477,7 @@ namespace KeyCondom
                 shut.Attach(env);
                 if (closing || IsDisposed) return;
                 state = "creating the web view";
+                shut.MarkControllerStarting();
                 await web.EnsureCoreWebView2Async(env);
                 shut.Note(web);
                 if (closing || IsDisposed) return;
@@ -3218,9 +3519,10 @@ namespace KeyCondom
             }
             catch (Exception ex)
             {
+                shut.Note(web);
                 // the window was closed while the web view was starting (E_ABORT and the like): a normal close
                 if (closing || IsDisposed) return;
-                WebHost.Die("claw app: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
+                Fail("claw app: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime);
             }
         }
 
@@ -3371,18 +3673,33 @@ namespace KeyCondom
             base.OnFormClosed(e);
             try { Hide(); } catch (Exception) { }
             Child.KillLogin();
-            Application.ExitThread();
+            ExitLoop();
         }
 
-        /// After the message loop: hide at once, shut down the web view and wait for its browser process, then delete the folder.
+        /// After the message loop: hide at once, finish any pending start, shut down the web view and its processes, then delete the folder.
         public void Cleanup()
         {
+            if (cleaned) return;
+            cleaned = true;
+            Stopwatch total = Stopwatch.StartNew();
             try { if (watchdog != null) { watchdog.Stop(); watchdog.Dispose(); watchdog = null; } } catch (Exception) { }
+            try { if (!IsDisposed) Hide(); } catch (Exception) { }
             Child.KillLogin();
-            shut.Shutdown(this, web, null, null);
+            if (!failed && HasPendingStartup())
+            {
+                while (HasPendingStartup() && total.ElapsedMilliseconds < 4000)
+                {
+                    try { Application.DoEvents(); } catch (Exception) { }
+                    shut.Scan();
+                    if (!HasPendingStartup()) break;
+                    Thread.Sleep(15);
+                }
+                try { Application.DoEvents(); } catch (Exception) { }
+            }
+            shut.Shutdown(this, web, null, null, total, failed);
             web = null;
             env = null;
-            WebHost.DeleteDir(dataDir);
+            WebHost.DeleteDir(dataDir, delegate { shut.Reap(250); }, total, earlyClose || failed);
         }
     }
 
@@ -3420,17 +3737,22 @@ namespace KeyCondom
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             SignForm f = new SignForm(url);
-            Application.ThreadException += delegate (object s, ThreadExceptionEventArgs e)
+            ThreadExceptionEventHandler onErr = delegate (object s, ThreadExceptionEventArgs e)
             {
-                Out.Err("claw signin: " + e.Exception.GetType().Name + ": " + e.Exception.Message);
-                f.Code = 1;
-                Application.ExitThread();
+                f.Fail("claw signin: " + e.Exception.GetType().Name + ": " + e.Exception.Message, 1);
             };
-            f.Begin();
-            Application.Run();
-            int code = f.Code;
-            f.Cleanup();
-            return code;
+            Application.ThreadException += onErr;
+            try
+            {
+                f.Begin();
+                if (!f.Exited) Application.Run();
+                return f.Code;
+            }
+            finally
+            {
+                Application.ThreadException -= onErr;
+                f.Cleanup();
+            }
         }
     }
 
@@ -3457,18 +3779,22 @@ namespace KeyCondom
     class SignForm : Form
     {
         readonly string url, dataDir;
+        readonly WebShut shut;
         WebView2 web;
         CoreWebView2Environment env;
-        readonly WebShut shut = new WebShut();
+        Task startup;
         readonly List<PopupForm> popups = new List<PopupForm>();
+        readonly List<Task> popupStarts = new List<Task>();
         bool done;
         System.Windows.Forms.Timer doneTimer;
+        public bool Exited;
         public int Code = 1;
 
         public SignForm(string url)
         {
             this.url = url;
             dataDir = WebHost.NewDataDir();
+            shut = new WebShut(dataDir);
             Text = "Sign in with publik";
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -3477,7 +3803,7 @@ namespace KeyCondom
 
         string state = "starting";
         System.Windows.Forms.Timer watchdog;
-        bool closing;
+        bool closing, earlyClose, failed, finished, cleaned;
 
         static WebView2[] PopupWebs(PopupForm[] ps)
         {
@@ -3486,16 +3812,83 @@ namespace KeyCondom
             return ws;
         }
 
+        void HidePopups()
+        {
+            foreach (PopupForm p in popups.ToArray())
+            {
+                try { if (p != null && !p.IsDisposed) p.Hide(); } catch (Exception) { }
+            }
+        }
+
+        bool HasPendingStartup()
+        {
+            if (startup != null && !startup.IsCompleted) return true;
+            for (int i = popupStarts.Count - 1; i >= 0; i--)
+                if (!popupStarts[i].IsCompleted) return true;
+            return false;
+        }
+
+        void ExitLoop()
+        {
+            Exited = true;
+            Application.ExitThread();
+        }
+
+        void FinishClose()
+        {
+            if (finished) return;
+            finished = true;
+            if (!failed)
+            {
+                Out.Raw(Encoding.ASCII.GetBytes((done ? "done" : "closed") + "\n"));
+                Code = done ? 0 : 1;
+            }
+            ExitLoop();
+        }
+
+        /// The web view failed or is stuck: say why in one line, hide the window at once, and leave the loop so Cleanup runs.
+        public void Fail(string line, int code)
+        {
+            if (failed) return;
+            failed = true;
+            closing = true;
+            Code = code;
+            try { if (watchdog != null) watchdog.Stop(); } catch (Exception) { }
+            try { if (doneTimer != null) doneTimer.Stop(); } catch (Exception) { }
+            Out.Err(line);
+            HidePopups();
+            try { Hide(); } catch (Exception) { }
+            FinishClose();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (closing) { e.Cancel = true; return; }
             closing = true;
+            if (!done && state != "page loaded") earlyClose = true;
+            try { if (watchdog != null) watchdog.Stop(); } catch (Exception) { }
+            try { if (doneTimer != null) doneTimer.Stop(); } catch (Exception) { }
+            HidePopups();
+            try { Hide(); } catch (Exception) { }
+            if (HasPendingStartup())
+            {
+                earlyClose = true;
+                e.Cancel = true;
+                FinishClose();
+                return;
+            }
             PopupForm[] ps = popups.ToArray();
             shut.Prepare(web, PopupWebs(ps));
             base.OnFormClosing(e);
         }
 
+        public void Begin()
+        {
+            startup = StartAsync();
+        }
+
         /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the process with 70.
-        public async void Begin()
+        async Task StartAsync()
         {
             try
             {
@@ -3508,8 +3901,9 @@ namespace KeyCondom
                 WebHost.Front(this);
                 watchdog = new System.Windows.Forms.Timer();
                 watchdog.Interval = 20000;
-                watchdog.Tick += delegate { if (!closing) WebHost.Die("claw signin: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Tick += delegate { if (!closing) Fail("claw signin: the web view is not ready after 20 seconds (" + state + ")", 70); };
                 watchdog.Start();
+                if (closing || IsDisposed) return;
                 // the session lives in this folder only: it is deleted when the window is gone
                 state = "creating the web view environment";
                 CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
@@ -3518,10 +3912,12 @@ namespace KeyCondom
                 shut.Attach(env);
                 if (closing || IsDisposed) return;
                 state = "creating the web view";
+                shut.MarkControllerStarting();
                 await web.EnsureCoreWebView2Async(env);
                 shut.Note(web);
                 if (closing || IsDisposed) return;
                 watchdog.Stop();
+                state = "loading the page";
                 CoreWebView2 core = web.CoreWebView2;
                 core.Settings.IsStatusBarEnabled = false;
                 core.NewWindowRequested += OnNewWindow;
@@ -3538,9 +3934,10 @@ namespace KeyCondom
             }
             catch (Exception ex)
             {
+                shut.Note(web);
                 // the window was closed while the web view was starting: a normal close (the form says "closed", exit 1)
                 if (closing || IsDisposed) return;
-                WebHost.Die("claw signin: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
+                Fail("claw signin: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime);
             }
         }
 
@@ -3563,6 +3960,7 @@ namespace KeyCondom
         {
             WebHost.Trace("navigation completed: " + e.IsSuccess + " " + e.WebErrorStatus + " " + web.CoreWebView2.Source);
             if (!e.IsSuccess) Out.Err("claw signin: a page did not load (" + e.WebErrorStatus + ")");
+            if (e.IsSuccess) state = "page loaded";
             if (done || !e.IsSuccess) return;
             Uri u;
             if (!Uri.TryCreate(web.CoreWebView2.Source, UriKind.Absolute, out u)) return;
@@ -3591,7 +3989,11 @@ namespace KeyCondom
                 p.FormClosed += delegate { popups.Remove(p); };     // a person who closes it does not end the sign-in
                 p.Show();
                 WebHost.Front(p);
-                await p.web.EnsureCoreWebView2Async(env);
+                shut.MarkControllerStarting();
+                Task init = p.web.EnsureCoreWebView2Async(env);
+                popupStarts.Add(init);
+                try { await init; }
+                finally { popupStarts.Remove(init); }
                 shut.Note(p.web);
                 if (closing || IsDisposed || p.IsDisposed)
                 {
@@ -3609,6 +4011,7 @@ namespace KeyCondom
             {
                 if (p != null)
                 {
+                    shut.Note(p.web);
                     popups.Remove(p);
                     try { p.Hide(); } catch (Exception) { }
                     try { p.web.Dispose(); } catch (Exception) { }
@@ -3623,22 +4026,36 @@ namespace KeyCondom
             base.OnFormClosed(e);
             foreach (PopupForm p in popups.ToArray()) { try { p.Hide(); p.Close(); } catch (Exception) { } }
             try { Hide(); } catch (Exception) { }
-            Out.Raw(Encoding.ASCII.GetBytes((done ? "done" : "closed") + "\n"));
-            Code = done ? 0 : 1;
-            Application.ExitThread();
+            FinishClose();
         }
 
         public void Cleanup()
         {
+            if (cleaned) return;
+            cleaned = true;
+            Stopwatch total = Stopwatch.StartNew();
             try { if (watchdog != null) { watchdog.Stop(); watchdog.Dispose(); watchdog = null; } } catch (Exception) { }
             try { if (doneTimer != null) { doneTimer.Stop(); doneTimer.Dispose(); doneTimer = null; } } catch (Exception) { }
+            HidePopups();
+            try { if (!IsDisposed) Hide(); } catch (Exception) { }
+            if (!failed && HasPendingStartup())
+            {
+                while (HasPendingStartup() && total.ElapsedMilliseconds < 4000)
+                {
+                    try { Application.DoEvents(); } catch (Exception) { }
+                    shut.Scan();
+                    if (!HasPendingStartup()) break;
+                    Thread.Sleep(15);
+                }
+                try { Application.DoEvents(); } catch (Exception) { }
+            }
             PopupForm[] ps = popups.ToArray();
             WebView2[] ws = PopupWebs(ps);
             popups.Clear();
-            shut.Shutdown(this, web, ps, ws);
+            shut.Shutdown(this, web, ps, ws, total, failed);
             web = null;
             env = null;
-            WebHost.DeleteDir(dataDir);
+            WebHost.DeleteDir(dataDir, delegate { shut.Reap(250); }, total, earlyClose || failed);
         }
     }
 

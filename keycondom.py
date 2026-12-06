@@ -423,6 +423,9 @@ class LoginUI:
         return "done" if r.returncode == 0 else "closed"
 
     def open_url(self, url):
+        if os.environ.get("KEYCONDOM_NO_BROWSER") == "1":      # tests only: print the link, start no browser
+            print(f"Open this link to sign in: {url}", flush=True)
+            return
         import webbrowser
         print(f"Open this link if your browser does not open: {url}", flush=True)
         webbrowser.open(url)

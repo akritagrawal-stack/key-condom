@@ -241,10 +241,6 @@ class StatusTests(unittest.TestCase):
         r, s = e.kc_json("status", KEYCONDOM_NO_CLAW="1")
         self.assertEqual(s.get("signin_window"), False)
 
-    @unittest.skip("R4.6 on Windows (signin_window follows claw.exe webview): a fake claw.exe cannot be made here; the real one is covered by the 'webview' and 'signin' modes of windows/test_claw.py")
-    def test_signin_window_follows_claw_webview(self):
-        pass
-
 
 # ---------------------------------------------------------------- R7.4 path
 
@@ -1030,21 +1026,358 @@ class WindowsPageTests(unittest.TestCase):
         self.assertNotRegex(t, r"sk-[A-Za-z0-9]{12,}")
 
 
-# ---------------------------------------------------------------- not reachable from the command line
+# ---------------------------------------------------------------- publik: sign-in, gate, helper (Addendum 1)
+
+class FakePublik:
+    """The two endpoints of the spec (Addendum 1, item 2). `state` is 'unclaimed' or 'claimed'; a test flips it
+    directly, or the fake helper does through GET /__flip."""
+
+    def __init__(self):
+        self.state = "unclaimed"
+        self.log = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def body_json(self):
+                n = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                try:
+                    return json.loads(raw.decode() or "{}")
+                except ValueError:
+                    return {}
+
+            def do_POST(self):
+                body = self.body_json()
+                path = self.path.split("?")[0]
+                outer.log.append(("POST", path, body))
+                if path == "/api/v1/installs":
+                    return self.reply(201, {"key": "pk_fake_0000", "base_url": outer.origin + "/api/v1",
+                                            "install_id": body.get("install_id", "x"),
+                                            "claim_url": outer.origin + "/claim/ABCD-1234",
+                                            "embed_url": outer.origin + "/embed/claim/ABCD-1234"})
+                self.reply(200, {})
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                outer.log.append(("GET", path, self.headers.get("Authorization", "")))
+                if path == "/api/v1/wallet":
+                    claimed = outer.state == "claimed"
+                    return self.reply(200, {"claim_state": outer.state, "claim_url": outer.origin + "/claim/ABCD-1234",
+                                            "embed_url": outer.origin + "/embed/claim/ABCD-1234",
+                                            "account": {"handle": "tester"} if claimed else None})
+                if path == "/__flip":
+                    outer.state = "claimed"
+                return self.reply(200, {})
+
+            do_PUT = do_POST
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.origin = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def count(self, method, path):
+        return sum(1 for m, p, _ in list(self.log) if m == method and p == path)
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+FAKE_CLAW_PY = """#!%(py)s
+import os, sys, urllib.request
+here = os.path.dirname(os.path.abspath(__file__))
+cfg = {}
+try:
+    for l in open(os.path.join(here, "claw.cfg")):
+        if "=" in l:
+            k, v = l.rstrip("\\n").split("=", 1)
+            cfg[k] = v
+except OSError:
+    pass
+a = sys.argv[1:]
+open(os.path.join(here, "claw.log"), "a").write(" ".join(a) + "\\n")
+c = a[0] if a else ""
+if c == "webview":
+    code = int(cfg.get("webview", "0"))
+    print('{"webview": %%s}' %% ("true" if code == 0 else "false"))
+    sys.exit(code)
+if c == "signin":
+    if cfg.get("flip"):
+        try:
+            urllib.request.urlopen(cfg["flip"], timeout=5).read()
+        except OSError:
+            pass
+    sys.exit(int(cfg.get("signin", "0")))
+if c == "app":
+    sys.exit(int(cfg.get("app", "0")))
+if c == "trust":
+    print('{"trusted": true}')
+sys.exit(0)
+"""
+
+FAKE_CLAW_CS = r"""
+using System; using System.Collections.Generic; using System.IO; using System.Net;
+class P {
+  static int Main(string[] a) {
+    string dir = AppDomain.CurrentDomain.BaseDirectory;
+    Dictionary<string, string> cfg = new Dictionary<string, string>();
+    string f = Path.Combine(dir, "claw.cfg");
+    if (File.Exists(f)) foreach (string l in File.ReadAllLines(f)) { int i = l.IndexOf('='); if (i > 0) cfg[l.Substring(0, i)] = l.Substring(i + 1); }
+    File.AppendAllText(Path.Combine(dir, "claw.log"), string.Join(" ", a) + "\n");
+    string c = a.Length > 0 ? a[0] : "";
+    if (c == "webview") { int w = cfg.ContainsKey("webview") ? int.Parse(cfg["webview"]) : 0; Console.WriteLine(w == 0 ? "{\"webview\": true}" : "{\"webview\": false}"); return w; }
+    if (c == "signin") { if (cfg.ContainsKey("flip") && cfg["flip"] != "") { try { new WebClient().DownloadString(cfg["flip"]); } catch (Exception) { } } return cfg.ContainsKey("signin") ? int.Parse(cfg["signin"]) : 0; }
+    if (c == "app") return cfg.ContainsKey("app") ? int.Parse(cfg["app"]) : 0;
+    if (c == "trust") Console.WriteLine("{\"trusted\": true}");
+    return 0;
+  }
+}
+"""
+
+_fake_exe = {}
+
+
+def fake_claw_exe():
+    """Compile the fake claw.exe once (the .NET Framework C# compiler is on every Windows)."""
+    if "p" not in _fake_exe:
+        _fake_exe["p"] = None
+        win = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        csc = next((q for q in (win / "Microsoft.NET" / sub / "v4.0.30319" / "csc.exe" for sub in ("Framework64", "Framework")) if q.exists()), None)
+        if csc:
+            d = Path(tempfile.mkdtemp(prefix="kc-fakeclaw-"))
+            (d / "fake.cs").write_text(FAKE_CLAW_CS)
+            subprocess.run([str(csc), "/nologo", "/out:" + str(d / "claw.exe"), str(d / "fake.cs")], capture_output=True, timeout=120,
+                           creationflags=0x08000000)
+            if (d / "claw.exe").exists():
+                _fake_exe["p"] = d / "claw.exe"
+    return _fake_exe["p"]
+
+
+def helper_can_exist(tc):
+    if sys.platform.startswith("linux"):
+        tc.skipTest("Linux has no sign-in window and no claw helper")
+    if WIN and fake_claw_exe() is None:
+        tc.skipTest("no .NET Framework csc.exe to build a fake claw.exe")
+
+
+def world(tc, server, helper=False, limit=3, poll=0.3, **cfg):
+    """A program copy with a gate (PUBLIK_APP_TOKEN=pat_fake), the fake publik server, short waits, no browser, a temp
+    shared publik folder, and optionally a fake claw helper configured by `cfg` (webview, signin, app exit codes)."""
+    e = Env(tc, fake_claw=False)
+    e.env.update(PUBLIK_APP_TOKEN="pat_fake", PUBLIK_ORIGIN=server.origin, PUBLIK_TELEMETRY="off",
+                 PUBLIK_POLL_SECONDS=str(poll), PUBLIK_POLL_LIMIT_SECONDS=str(limit), KEYCONDOM_NO_BROWSER="1",
+                 XDG_CONFIG_HOME=str(e.home / ".config"), LOCALAPPDATA=str(e.home / "AppData" / "Local"),
+                 APPDATA=str(e.home / "AppData" / "Roaming"))
+    marker = e.tmp / "browser-opened.txt"
+    if not WIN:
+        b = e.tmp / "fakebrowser.sh"
+        b.write_text('#!/bin/sh\necho "$@" >> "%s"\n' % marker)
+        b.chmod(0o755)
+        e.env["BROWSER"] = str(b)
+    e.browser_marker = marker
+    e.helper_dir = e.prog
+    if helper:
+        if WIN:
+            shutil.copy2(fake_claw_exe(), e.prog / "claw.exe")
+        else:
+            c = e.prog / "claw"
+            c.write_text(FAKE_CLAW_PY % {"py": sys.executable})
+            c.chmod(0o755)
+        cfg.setdefault("flip", "")
+        (e.prog / "claw.cfg").write_text("".join("%s=%s\n" % (k, v) for k, v in cfg.items()))
+    e.claw_log = lambda: [x.split() for x in (e.prog / "claw.log").read_text().splitlines()] if (e.prog / "claw.log").exists() else []
+    return e
+
+
+def kill_tree(p):
+    if p.poll() is not None:
+        return
+    if WIN:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    else:
+        p.kill()
+    p.wait()
+
+
+TIMEOUT_LINE = "No sign-in after 10 minutes. Run: keycondom login"
+
+
+class PublikTests(unittest.TestCase):
+    def setUp(self):
+        self.srv = FakePublik()
+        self.addCleanup(self.srv.close)
+
+    def test_gate_stops_a_command_while_unclaimed(self):
+        e = world(self, self.srv)
+        r = e.kc("list")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("Sign in with publik first", r.stdout + r.stderr)
+        r, s = e.kc_json("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIs(s["token"], True)
+        self.assertIs(s["signed_in"], False)
+
+    def test_gate_opens_when_claimed(self):
+        e = world(self, self.srv)
+        self.srv.state = "claimed"
+        r = e.kc("list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r, s = e.kc_json("status")
+        self.assertIs(s["signed_in"], True)
+
+    def test_r5_1_browser_fallback_times_out_with_exit_1_and_the_exact_line(self):
+        limit = 3
+        e = world(self, self.srv, limit=limit)
+        t0 = time.time()
+        r = e.kc("login", timeout=limit + 30)
+        el = time.time() - t0
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn(TIMEOUT_LINE, out)
+        self.assertLess(el, limit + 8, "login must end within the limit plus a few seconds (%.1f s)" % el)
+        self.assertGreater(el, limit - 1.5, "login ended before the limit (%.1f s)" % el)
+        self.assertIn("ABCD-1234", out, "with KEYCONDOM_NO_BROWSER=1 the link is printed")
+        self.assertGreaterEqual(self.srv.count("GET", "/api/v1/wallet"), 2, "login must keep asking the server")
+        if not WIN:
+            self.assertFalse(e.browser_marker.exists(), "no browser must be started")
+        r = e.kc("list")
+        self.assertEqual(r.returncode, 3, "still not signed in after the timeout")
+
+    def test_r5_2_login_killed_then_claimed_in_the_browser_later(self):
+        e = world(self, self.srv, limit=120)
+        env = dict(e.env)
+        p = subprocess.Popen([sys.executable, str(e.prog / "keycondom.py"), "login"], env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(kill_tree, p)
+        end = time.time() + 40
+        while time.time() < end and self.srv.count("GET", "/api/v1/wallet") < 2:
+            time.sleep(0.2)
+        self.assertGreaterEqual(self.srv.count("GET", "/api/v1/wallet"), 2, "login never started waiting")
+        kill_tree(p)                                    # the console is closed
+        self.assertEqual(self.srv.state, "unclaimed")
+        self.srv.state = "claimed"                      # the person finishes in the browser later
+        r, s = e.kc_json("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIs(s["signed_in"], True, "status must report signed_in after the late sign-in")
+        r = e.kc("list")
+        self.assertEqual(r.returncode, 0, "the next gated command must pass with no second sign-in: " + r.stdout + r.stderr)
+
+    def test_r5_3_onboard_skips_step_one_when_signed_in(self):
+        # the control: unclaimed, step 1 runs and prints the sign-in link, then ends at the limit
+        e = world(self, self.srv, limit=3)
+        r = e.kc("onboard", timeout=90)
+        self.assertIn("ABCD-1234", r.stdout + r.stderr, "control: step 1 must show the sign-in link when not signed in")
+        # claimed: step 1 is skipped
+        srv2 = FakePublik()
+        self.addCleanup(srv2.close)
+        srv2.state = "claimed"
+        e2 = world(self, srv2, limit=3)
+        r2 = e2.kc("onboard", timeout=90)
+        out = r2.stdout + r2.stderr
+        self.assertNotIn("ABCD-1234", out, "step 1 must be skipped when the person is signed in")
+        self.assertNotIn(TIMEOUT_LINE, out)
+        self.assertLessEqual(srv2.count("GET", "/api/v1/wallet"), 3, "no sign-in waiting loop when already signed in")
+
+    # ---- R4.6 with a fake helper
+
+    def test_r4_6_status_signin_window_follows_the_helper(self):
+        helper_can_exist(self)
+        e = world(self, self.srv, helper=True, webview=0)
+        r, s = e.kc_json("status")
+        self.assertIs(s["signin_window"], True)
+        if WIN:
+            e = world(self, self.srv, helper=True, webview=1)
+            r, s = e.kc_json("status")
+            self.assertIs(s["signin_window"], False, "claw.exe webview exits 1: no sign-in window")
+            e = world(self, self.srv)
+            r, s = e.kc_json("status")
+            self.assertIs(s["signin_window"], False, "no claw.exe: no sign-in window")
+
+    def test_r4_6_login_uses_the_window_when_the_helper_signs_in(self):
+        helper_can_exist(self)
+        if sys.platform.startswith("linux"):
+            return
+        e = world(self, self.srv, helper=True, webview=0, signin=0, flip=self.srv.origin + "/__flip")
+        r = e.kc("login", timeout=60)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        sign = [x for x in e.claw_log() if x[:1] == ["signin"]]
+        self.assertEqual(len(sign), 1, "login must run 'claw signin <embed_url>' once: %s" % e.claw_log())
+        self.assertTrue(len(sign[0]) == 2 and sign[0][1].startswith(self.srv.origin + "/embed/"), sign)
+        self.assertNotIn("/claim/", out, "no browser link when the sign-in window is used")
+        if not WIN:
+            self.assertFalse(e.browser_marker.exists())
+        r, s = e.kc_json("status")
+        self.assertIs(s["signed_in"], True)
+        self.assertEqual(e.kc("list").returncode, 0)
+
+    def test_r4_6_exit_69_from_the_window_falls_back_to_the_browser_flow(self):
+        helper_can_exist(self)
+        if sys.platform.startswith("linux"):
+            return
+        e = world(self, self.srv, helper=True, webview=0, signin=69, limit=60)
+        threading.Timer(2.5, lambda: setattr(self.srv, "state", "claimed")).start()   # the person signs in in the browser
+        r = e.kc("login", timeout=90)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(len([x for x in e.claw_log() if x[:1] == ["signin"]]), 1)
+        self.assertIn("/claim/ABCD-1234", out, "the browser flow prints the link")
+        r, s = e.kc_json("status")
+        self.assertIs(s["signed_in"], True)
+
+    @unittest.skipUnless(WIN, "the Windows rule: no web view means the browser flow (on the Mac the helper is always the window)")
+    def test_r4_6_no_web_view_never_calls_signin(self):
+        helper_can_exist(self)
+        e = world(self, self.srv, helper=True, webview=1, signin=0, limit=3)
+        r = e.kc("login", timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(TIMEOUT_LINE, r.stdout + r.stderr)
+        self.assertEqual([x for x in e.claw_log() if x[:1] == ["signin"]], [], "claw signin must not run without a web view")
+
+    # ---- R5.4 open with a helper whose app exits 69
+
+    def open_proc(self, e):
+        return subprocess.Popen([sys.executable, str(e.prog / "keycondom.py"), "open"], env=dict(e.env), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @unittest.skipUnless(WIN, "R5.4: on the Mac 'open' opens the installed app and never starts claw app")
+    def test_r5_4_open_runs_onboard_when_the_app_window_cannot_open(self):
+        helper_can_exist(self)
+        e = world(self, self.srv, helper=True, webview=0, app=69, limit=30)
+        p = self.open_proc(e)
+        self.addCleanup(kill_tree, p)
+        end = time.time() + 40
+        while time.time() < end and self.srv.count("GET", "/api/v1/wallet") < 3:
+            time.sleep(0.2)
+        self.assertIn(["app"], e.claw_log(), "open must start 'claw app' first")
+        self.assertGreaterEqual(self.srv.count("GET", "/api/v1/wallet"), 3,
+                                "after exit 69 the console onboard must start and wait for the sign-in (step 1)")
+
+    @unittest.skipUnless(WIN, "R5.4: on the Mac 'open' opens the installed app and never starts claw app")
+    def test_r5_4_open_stops_after_the_app_window_when_it_ends_normally(self):
+        helper_can_exist(self)
+        e = world(self, self.srv, helper=True, webview=0, app=0, limit=30)
+        t0 = time.time()
+        r = e.kc("open", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(["app"], e.claw_log())
+        time.sleep(1.5)
+        self.assertLessEqual(self.srv.count("GET", "/api/v1/wallet"), 1, "onboard must not start when the app window ended with 0")
+
 
 class NotReachable(unittest.TestCase):
-    @unittest.skip("R5.1: the 10 minute wait cannot be shortened and the spec does not define publik's server answers (see disputes in test-author-notes.md)")
-    def test_login_without_a_web_view_ends_after_10_minutes_with_exit_1(self):
-        pass
-
-    @unittest.skip("R5.2: a sign-in finished in the browser after the waiting program is gone needs publik's server protocol (see disputes)")
-    def test_signin_in_the_browser_survives_the_waiting_program(self):
-        pass
-
-    @unittest.skip("R5.3: onboard skipping step 1 when signed in needs publik's server protocol (see disputes)")
-    def test_onboard_skips_step_one_when_signed_in(self):
-        pass
-
     @unittest.skip("R7.4 PATH editing as a pure function on strings: the spec names no function; the registry tests above cover the logic on Windows (see disputes)")
     def test_path_string_logic(self):
         pass

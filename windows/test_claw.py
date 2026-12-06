@@ -448,12 +448,13 @@ def stage_dir(name, webview=True, fake=True, kc_exe=None):
     return d
 
 
-def app_env(name, **extra):
+def app_env(name, real_profile=False, **extra):
     home = WORK / ("home-" + name)
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
-    env = dict(os.environ, KEYCONDOM_HOME=str(home / ".keycondom"), USERPROFILE=str(home),
-               PUBLIK_ORIGIN="http://127.0.0.1:9")
+    env = dict(os.environ, KEYCONDOM_HOME=str(home / ".keycondom"), PUBLIK_ORIGIN="http://127.0.0.1:9")
+    if not real_profile:
+        env["USERPROFILE"] = str(home)
     for k in ("PUBLIK_APP_TOKEN", "KEYCONDOM_AUTODEMO", "KEYCONDOM_APP_QUERY", "KEYCONDOM_APP_SHOT",
               "KEYCONDOM_TEST_PRESS", "KC_FAKE_LOGIN"):
         env.pop(k, None)
@@ -542,6 +543,52 @@ def temp_dirs():
 def webview_data_dirs(before):
     """Folders that appeared in %TEMP% since `before` and hold a WebView2 user data folder (EBWebView)."""
     return {p for p in temp_dirs() - before if (p / "EBWebView").exists() or any(p.glob("*/EBWebView"))}
+
+
+def webview_temp_dirs():
+    """All keycondom-webview-* folders currently under %TEMP%."""
+    t = Path(os.environ.get("TEMP") or tempfile.gettempdir())
+    try:
+        return {p for p in t.iterdir()
+                if p.is_dir() and not p.is_symlink() and p.name.lower().startswith("keycondom-webview-")}
+    except OSError:
+        return set()
+
+
+def cleanup_webview_dirs(before):
+    """Remove keycondom-webview-* folders under %TEMP% that appeared during this mode and are not held open."""
+    removed = 0
+    pending = [(p, False) for p in sorted(webview_temp_dirs() - before)]
+    for attempt in range(4):
+        if not pending:
+            break
+        if attempt > 0:
+            time.sleep(0.5)
+        still = []
+        for p, claimed in pending:
+            if not p.exists():
+                if claimed:
+                    removed += 1
+                continue
+            target = p
+            if not claimed:
+                # On Windows, renaming a folder fails if any process holds an open handle inside it,
+                # so we never partially delete a folder that a running process still uses.
+                probe = p.with_name("%s.kc-del-%d" % (p.name, os.getpid()))
+                try:
+                    os.rename(p, probe)
+                except OSError:
+                    still.append((p, False))
+                    continue
+                target = probe
+            shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                removed += 1
+            else:
+                still.append((target, True))
+        pending = still
+    print("cleanup: removed %d keycondom-webview-* folder(s) under %%TEMP%%" % removed, flush=True)
+    return removed
 
 
 # ---- a minimal DevTools client (WebView2 honors WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS), only for the bridge and
@@ -989,10 +1036,19 @@ def bridge():
         print("skip: no csc.exe, the keycondom.exe preference is not tested")
 
     # 4. ops sent from the page (through DevTools), while a fake login blocks
+    # Keep the real USERPROFILE here because WebView2 on some Windows 11 machines ignores
+    # --remote-debugging-port when USERPROFILE points to a fake folder. This is safe because
+    # KEYCONDOM_HOME stays a temp folder, PUBLIK_ORIGIN is fake, st contains only claw.exe and
+    # the staged fake keycondom.py (no keycondom.exe), and every op sent here (status, integrate,
+    # refresh, update, demo_grab, demo_put, demo, login) is answered by that staged fake program,
+    # which only appends to calls.log and prints fixed JSON (never writing skill files, PATH, or
+    # anything under USERPROFILE). We also verify that status came from the staged fake program
+    # before sending integrate or any other op.
     port = free_port()
     st = stage_dir("bridge-ops")
-    env = app_env("bridge-ops", KEYCONDOM_APP_QUERY="page=os", KC_FAKE_LOGIN_SECONDS="6",
+    env = app_env("bridge-ops", real_profile=True, KEYCONDOM_APP_QUERY="page=os", KC_FAKE_LOGIN_SECONDS="6",
                   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=%d" % port)
+    print("bridge ops: USERPROFILE mode = real (not overridden; KEYCONDOM_HOME=%s)" % env["KEYCONDOM_HOME"], flush=True)
     p = popen(st / "claw.exe", ["app"], env)
     w = wait_for(lambda: next((x for x in windows_of(p.pid) if x["title"] == "Key Condom"), None), 40)
     if w is None:
@@ -1000,14 +1056,17 @@ def bridge():
               % ("still running" if p.poll() is None else "ended with exit %s" % p.poll()))
         if p.poll() is None:
             p.kill()
+            p.wait()
         return
     ws, target, seen_urls = open_cdp(port, 20, url_part="app.html")
     if ws is None:
-        check(False, "bridge ops: no DevTools page target with 'app.html' appeared on port %d within 20 seconds "
+        check(False, "bridge ops: DevTools still did not open with the real USERPROFILE: "
+              "no page target with 'app.html' appeared on port %d within 20 seconds "
               "after the window appeared (the test sets WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=%d; "
               "target URLs seen: %s)" % (port, port, seen_urls or "none"))
         if p.poll() is None:
             p.kill()
+            p.wait()
         return
     check(True, "DevTools reached the page")
     try:
@@ -1019,6 +1078,7 @@ def bridge():
                   % (ws.eval("document.readyState"), ws.eval("typeof call")))
             if p.poll() is None:
                 p.kill()
+                p.wait()
             return
         check(True, "app.html is ready before sending ops")
         ws.eval("(function(){if(window.__kct)return;window.__kct={};var o=window.__reply;"
@@ -1039,7 +1099,15 @@ def bridge():
                 return None
 
         post(90001, "status")
-        check(reply(90001) == FAKE_STATUS, "op status: the reply is the JSON that status prints")
+        r1 = reply(90001)
+        check(r1 == FAKE_STATUS, "op status: the reply is the JSON that status prints")
+        if r1 != FAKE_STATUS or ["status"] not in calls(st):
+            check(False, "bridge ops: status was not answered by the staged fake program "
+                  "(stopping before other ops to protect the real USERPROFILE)")
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            return
         post(90002, "no_such_op")
         check(reply(90002) == {}, "an unknown op gets {}")
         post(90003, "integrate", ["--claude", "--evil", "; calc", "--codex"])
@@ -1496,7 +1564,11 @@ if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     if name not in tests:
         sys.exit("usage: test_claw.py " + "|".join(tests))
-    tests[name]()
+    before_webview = webview_temp_dirs()
+    try:
+        tests[name]()
+    finally:
+        cleanup_webview_dirs(before_webview)
     if failed:
         print(f"{len(failed)} check(s) failed:\n  " + "\n  ".join(failed))
         sys.exit(1)

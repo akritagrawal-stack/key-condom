@@ -636,15 +636,22 @@ class WS:
             pass
 
 
-def open_cdp(port, timeout=30):
+def open_cdp(port, timeout=20, url_part="app.html"):
+    seen_urls = []
+
     def page():
         t = cdp_targets(port)
         for x in t or []:
-            if x.get("type") == "page" and x.get("webSocketDebuggerUrl"):
+            u = x.get("url")
+            if u is not None and u not in seen_urls:
+                seen_urls.append(u)
+            if (x.get("type") == "page" and x.get("webSocketDebuggerUrl")
+                    and (not url_part or (u and url_part in u))):
                 return x
         return None
+
     t = wait_for(page, timeout)
-    return (WS(t["webSocketDebuggerUrl"]), t) if t else (None, None)
+    return (WS(t["webSocketDebuggerUrl"]), t, seen_urls) if t else (None, None, seen_urls)
 
 
 class Origin:
@@ -994,11 +1001,11 @@ def bridge():
         if p.poll() is None:
             p.kill()
         return
-    ws, target = open_cdp(port, 20)
+    ws, target, seen_urls = open_cdp(port, 20, url_part="app.html")
     if ws is None:
-        check(False, "bridge ops: the DevTools port %d did not open within 20 seconds after the window appeared "
-              "(the test sets WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=%d; targets seen: %s)"
-              % (port, port, cdp_targets(port)))
+        check(False, "bridge ops: no DevTools page target with 'app.html' appeared on port %d within 20 seconds "
+              "after the window appeared (the test sets WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=%d; "
+              "target URLs seen: %s)" % (port, port, seen_urls or "none"))
         if p.poll() is None:
             p.kill()
         return
@@ -1006,6 +1013,14 @@ def bridge():
     try:
         check("app.html" in target["url"] and target["url"].startswith(("file:", "http")),
               "the window shows the local app.html (%s)" % target["url"].split("?")[0][-60:])
+        ready = wait_for(lambda: ws.eval("document.readyState === 'complete' && typeof call === 'function'"), 10, 0.1)
+        if not ready:
+            check(False, "bridge ops: app.html was not ready within 10 seconds (readyState=%r, typeof call=%r)"
+                  % (ws.eval("document.readyState"), ws.eval("typeof call")))
+            if p.poll() is None:
+                p.kill()
+            return
+        check(True, "app.html is ready before sending ops")
         ws.eval("(function(){if(window.__kct)return;window.__kct={};var o=window.__reply;"
                 "window.__reply=function(id,t){if(id>=90000){window.__kct[id]=t}else if(o){o(id,t)}}})()")
         known = {x["hwnd"] for x in windows_now()}

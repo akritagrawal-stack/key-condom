@@ -936,6 +936,7 @@ def bridge():
     time.sleep(3)
     ws_ = windows_of(p.pid)
     check(w is not None and all(x["title"] == "Key Condom" for x in ws_), "without the bridge parameter the window title stays 'Key Condom'")
+    wait_for(lambda: ["refresh"] in calls(st), 10)
     c = calls(st)
     check(["refresh"] in c, "the app window calls refresh at start (%s)" % c)
     check(["update", "--check"] in c, "the app window calls update --check at start (%s)" % c)
@@ -1088,7 +1089,8 @@ def bridge():
             ws.eval("location.href = %s" % json.dumps(origin.origin + "/away-js"))
             ws.call("Page.navigate", url=origin.origin + "/away-cdp")
             time.sleep(2.5)
-            check(not origin.hits, "navigation to another address is cancelled (the server got %d requests)" % len(origin.hits))
+            check(not origin.hits, "navigation to another address is cancelled (the server got %d requests: %s)"
+                  % (len(origin.hits), ", ".join("GET %s%s" % (h["path"], "?" + h["query"] if h["query"] else "") for h in origin.hits) or "none"))
             t = next((x for x in (cdp_targets(port) or []) if x.get("type") == "page"), {})
             check("app.html" in t.get("url", "") and "127.0.0.1:%d" % origin.port not in t.get("url", ""),
                   "the page is still the local app.html after the attempts (%s)" % t.get("url", "")[:80])

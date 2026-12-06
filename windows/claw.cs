@@ -23,6 +23,7 @@
 //   claw webview           {"webview": true} and exit 0 when a WebView2 Runtime is on this computer, else false and exit 1
 //   claw signin <url>      the publik sign-in page in a window; prints done (exit 0) or closed (exit 1); exit 69 if no WebView2
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -2553,7 +2554,7 @@ namespace KeyCondom
             }
             catch (Exception) { }
             string dir = Path.Combine(root, "keycondom-webview-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(dir);
+            Directory.CreateDirectory(Path.Combine(dir, "EBWebView"));      // the folder of the web view profile exists from the first moment
             try { lockFile = new FileStream(Path.Combine(dir, "claw.lock"), FileMode.Create, FileAccess.ReadWrite, FileShare.None); }
             catch (Exception) { }
             return dir;
@@ -2736,6 +2737,36 @@ namespace KeyCondom
             return l.ToArray();
         }
 
+        // The short ops run one after the other in the order of the messages (refresh, status, update at the start of the
+        // page must not start together). login and the demo ops take long and run on their own threads.
+        static readonly BlockingCollection<Action> shortJobs = new BlockingCollection<Action>();
+        static Thread worker;
+
+        public static bool IsShort(string op)
+        {
+            return op == "status" || op == "refresh" || op == "update" || op == "integrate" || op == "open_page";
+        }
+
+        public static void Enqueue(Action job)
+        {
+            lock (shortJobs)
+            {
+                if (worker == null)
+                {
+                    worker = new Thread(delegate ()
+                    {
+                        foreach (Action a in shortJobs.GetConsumingEnumerable())
+                        {
+                            try { a(); } catch (Exception) { }
+                        }
+                    });
+                    worker.IsBackground = true;
+                    worker.Start();
+                }
+            }
+            shortJobs.Add(job);
+        }
+
         public static string Run(string op, List<string> flags, string[] place)
         {
             switch (op)
@@ -2872,6 +2903,7 @@ namespace KeyCondom
         string state = "starting";
         System.Windows.Forms.Timer watchdog;
         bool closing;
+        CoreWebView2Environment env;
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
@@ -2900,7 +2932,7 @@ namespace KeyCondom
                 state = "creating the web view environment";
                 CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
                 options.AdditionalBrowserArguments = WebHost.BrowserArguments();
-                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+                env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
                 state = "creating the web view";
                 await web.EnsureCoreWebView2Async(env);
                 state = "loading the page";
@@ -2914,6 +2946,17 @@ namespace KeyCondom
                 core.NewWindowRequested += OnNewWindow;
                 core.WebMessageReceived += OnMessage;
                 core.NavigationCompleted += OnNavigated;
+                // whatever way a navigation starts (script, DevTools), no request for a web address leaves this window
+                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += delegate (object s, CoreWebView2WebResourceRequestedEventArgs e)
+                {
+                    Uri u;
+                    if (Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
+                    {
+                        WebHost.Trace("request refused " + e.Request.Uri);
+                        e.Response = env.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Type: text/plain");
+                    }
+                };
                 core.ProcessFailed += delegate (object s, CoreWebView2ProcessFailedEventArgs e)
                 {
                     Out.Err("claw app: a web view process failed (" + e.ProcessFailedKind + ", " + e.Reason + ", exit code " + e.ExitCode + ")");
@@ -3054,11 +3097,13 @@ namespace KeyCondom
                 double s = Native.DpiOf(Handle) / 96.0;
                 place = new string[] { "--at", Px(o.X + r[0] * s) + "," + Px(o.Y + r[1] * s) + "," + Px(r[2] * s) + "," + Px(r[3] * s) };
             }
-            Thread t = new Thread(delegate ()
+            Action job = delegate
             {
                 string reply = Bridge.Run(op, flags, place);
                 try { BeginInvoke(new MethodInvoker(delegate { Reply(id, reply); })); } catch (Exception) { }
-            });
+            };
+            if (Bridge.IsShort(op)) { Bridge.Enqueue(job); return; }
+            Thread t = new Thread(delegate () { job(); });
             t.IsBackground = true;
             t.Start();
         }

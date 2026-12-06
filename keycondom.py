@@ -388,9 +388,12 @@ def web_view():
         return False
 
 
+NO_WEB_VIEW = False     # set when `claw app` said exit 69: this run has no web view, so the sign-in goes to the browser
+
+
 def signin_window():
     """True when a sign-in window can open here: the Mac with the helper; Windows with the helper and a web view."""
-    return bool(CLAW.exists()) and (not WIN or web_view())
+    return bool(CLAW.exists()) and not NO_WEB_VIEW and (not WIN or web_view())
 
 
 class LoginUI:
@@ -708,6 +711,8 @@ def cmd_open(a):
         _console(True)
         if rc != 69:
             sys.exit(rc)
+        global NO_WEB_VIEW
+        NO_WEB_VIEW = True
         print("The Key Condom window needs Microsoft Edge WebView2, which is not on this computer. The steps continue here.\n")
     try:
         cmd_onboard(a)

@@ -45,6 +45,11 @@ def check(ok, what):
     print(("PASS: " if ok else "FAIL: ") + what, flush=True)
     if not ok:
         failed.append(what)
+        fail_hook()
+
+
+def fail_hook():
+    """Set by the window modes: print the standard error (trace) of the claw.exe process that was started last."""
 
 
 def claw(*args, data=None, timeout=30):
@@ -452,23 +457,67 @@ def app_env(name, **extra):
     for k in ("PUBLIK_APP_TOKEN", "KEYCONDOM_AUTODEMO", "KEYCONDOM_APP_QUERY", "KEYCONDOM_APP_SHOT",
               "KEYCONDOM_TEST_PRESS", "KC_FAKE_LOGIN"):
         env.pop(k, None)
+    env["KEYCONDOM_WEBVIEW_TRACE"] = "1"          # claw trace: lines on standard error (None in `extra` turns it off)
     env.update(extra)
+    for k in [k for k, v in env.items() if v is None]:
+        del env[k]
     return env
 
 
+_procs = []
+EXIT_NAMES = {69: "69 = start-up failed", 70: "70 = the web view was not ready within 20 seconds"}
+
+
+def _drain(stream, sink):
+    try:
+        for chunk in iter(lambda: stream.read(4096), b""):
+            sink.append(chunk)
+    except (OSError, ValueError):
+        pass
+
+
 def popen(exe, args, env, cwd=None):
-    return subprocess.Popen([str(exe), *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **QUIET)
+    p = subprocess.Popen([str(exe), *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, **QUIET)
+    p.kc_name = " ".join([Path(str(exe)).name] + [str(a)[:60] for a in args])
+    p.kc_out, p.kc_err = [], []
+    p.kc_threads = [threading.Thread(target=_drain, args=(p.stdout, p.kc_out), daemon=True),
+                    threading.Thread(target=_drain, args=(p.stderr, p.kc_err), daemon=True)]
+    for t in p.kc_threads:
+        t.start()
+    _procs.append(p)
+    return p
 
 
 def finish(p, timeout=20):
+    timed_out = False
     try:
-        out, err = p.communicate(timeout=timeout)
+        p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         p.kill()
-        out, err = p.communicate()
-        return None, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
-    return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        p.wait()
+    for t in p.kc_threads:
+        t.join(3)
+    out = b"".join(p.kc_out).decode("utf-8", "replace")
+    err = b"".join(p.kc_err).decode("utf-8", "replace")
+    return (None if timed_out else p.returncode), out, err
+
+
+def _show_trace():
+    if not _procs:
+        return
+    p = _procs[-1]
+    code = p.poll()
+    err = b"".join(p.kc_err).decode("utf-8", "replace")
+    state = "still running" if code is None else "exit code %s" % EXIT_NAMES.get(code, code)
+    lines = err.splitlines()[-40:]
+    print("    standard error of '%s' (%s), last %d lines:" % (p.kc_name, state, len(lines)), flush=True)
+    for x in lines:
+        print("    | " + x[:300], flush=True)
+
+
+fail_hook = _show_trace
 
 
 def calls(stage):
@@ -708,12 +757,35 @@ APP_SCREENS = ["page=signin", "page=os", "page=agent&os=windows", "page=steps&ag
                "page=steps&agent=both&added=1"]
 
 
+def work_area():
+    r = wt.RECT()
+    ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0)     # SPI_GETWORKAREA
+    return r
+
+
+def screen_text():
+    work = work_area()
+    gm = ctypes.windll.user32.GetSystemMetrics
+    return "screen %dx%d, work area %dx%d" % (gm(0), gm(1), work.right - work.left, work.bottom - work.top)
+
+
+def app_height_expected(w, sc):
+    """Addendum 2 item 1: client 600 x 790 when the work area is tall enough (790 logical plus the caption and frame
+    of this window, measured as outer rect minus client rect), else 600 wide, shorter than 790, inside the work area.
+    Returns (full size expected, caption and frame height in pixels)."""
+    work = work_area()
+    l, t, r, b = w["rect"]
+    chrome = (b - t) - w["ch"]
+    return (work.bottom - work.top) >= 790 * sc + chrome, chrome
+
+
 def app():
     """claw.exe app: window geometry, picture of every screen, closing, no runtime, user data folder."""
     if not need_claw():
         return
     st = stage_dir("app")
     sc = 1.0
+    exp_ch = 790.0
     # 1. the window itself
     before = temp_dirs()
     p = popen(st / "claw.exe", ["app"], app_env("app", KEYCONDOM_APP_QUERY="page=os"))
@@ -722,8 +794,19 @@ def app():
     if w:
         sc = scale_of(w)
         print("window: client %dx%d at %d,%d dpi %d style %08x ex %08x" % (w["cw"], w["ch"], w["cx"], w["cy"], w["dpi"], w["style"], w["ex"]))
-        check(abs(w["cw"] - 600 * sc) <= 2 and abs(w["ch"] - 790 * sc) <= 2,
-              "the client size is 600 x 790 logical pixels (%d x %d at %.2f)" % (w["cw"], w["ch"], sc))
+        full, chrome = app_height_expected(w, sc)
+        work = work_area()
+        l, t, r, b = w["rect"]
+        info = "client %d x %d at DPI factor %.2f, caption and frame %d px, %s" % (w["cw"], w["ch"], sc, chrome, screen_text())
+        if full:
+            check(abs(w["cw"] - 600 * sc) <= 2 and abs(w["ch"] - 790 * sc) <= 2,
+                  "the work area is tall enough, so the client size is 600 x 790 logical pixels (%s)" % info)
+        else:
+            check(abs(w["cw"] - 600 * sc) <= 2 and w["ch"] < 790 * sc and w["ch"] > 0,
+                  "small screen: the client is 600 wide and shorter than 790 logical pixels (%s)" % info)
+            check(l >= work.left - 8 and t >= work.top - 8 and r <= work.right + 8 and b <= work.bottom + 8,
+                  "small screen: the whole window is inside the work area (window %d,%d,%d,%d; %s)" % (l, t, r, b, screen_text()))
+        exp_ch = w["ch"] if not full else 790 * sc
         check(not (w["style"] & 0x00040000), "the window has no sizing border (not resizable)")
         check(not (w["style"] & 0x00010000), "the window has no maximize button")
         check(bool(w["style"] & 0x00020000) and bool(w["style"] & 0x00080000), "the window has a minimize button and a system menu (close)")
@@ -763,8 +846,8 @@ def app():
         check(stats is not None, "app [%s]: the file is a PNG" % q)
         if stats:
             w_, h_, colors, top = stats
-            check(abs(w_ - 600 * sc) <= 0.03 * 600 * sc and abs(h_ - 790 * sc) <= 0.03 * 790 * sc,
-                  "app [%s]: the picture is the client area, 600 x 790 logical (%d x %d)" % (q, w_, h_))
+            check(abs(w_ - 600 * sc) <= 0.03 * 600 * sc and abs(h_ - exp_ch) <= 0.03 * exp_ch,
+                  "app [%s]: the picture is the client area, %d x %d expected, got %d x %d (%s)" % (q, 600 * sc, exp_ch, w_, h_, screen_text()))
             check(colors is None or (colors >= 8 and top < 0.97),
                   "app [%s]: the picture is not blank (%s colors, most common %.0f%%)" % (q, colors, (top or 0) * 100))
         hashes[q] = hashlib.sha256(shot_path.read_bytes()).hexdigest()
@@ -779,6 +862,7 @@ def app():
     # 3. no runtime / no files: exit 69, one line, no window
     for what, st2, extra in (("the WebView2 files are missing", stage_dir("app-nofiles", webview=False), {}),
                              ("the runtime is missing", stage_dir("app-noruntime"), {"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER": str(WORK / "empty-runtime")})):
+        extra = dict(extra, KEYCONDOM_WEBVIEW_TRACE=None)
         (WORK / "empty-runtime").mkdir(parents=True, exist_ok=True)
         p = popen(st2 / "claw.exe", ["app"], app_env("app", **extra))
         seen, end = [], time.time() + 20
@@ -1100,14 +1184,16 @@ def signin():
             claw("pastekey")
             got = wait_for(lambda: [x for x in org.recs if "len=6" in x], 8)
             claw("clipclear")
-            check(bool(got), "signin: Ctrl+V pastes a code into the page (the page saw 6 characters)")
+            lens = [x.split("len=")[-1] for x in org.recs]
+            check(bool(got), "signin: Ctrl+V pastes the 6 character code '482913' into the page: expected an input event with len=6, "
+                  "the page reported lengths %s (an empty list means the page saw no input at all)" % lens)
             close_window(w)
         else:
             check(False, "signin paste page: the window opens")
         finish(p, 20)
         # 6. no web view: exit 69, one line, no window
         st2 = stage_dir("signin-nofiles", webview=False, fake=False)
-        p, _ = run_signin(org, org.origin + "/embed/plain", stage=st2)
+        p, _ = run_signin(org, org.origin + "/embed/plain", {"KEYCONDOM_WEBVIEW_TRACE": None}, stage=st2)
         seen = []
         while p.poll() is None:
             seen += windows_of(p.pid)

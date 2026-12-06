@@ -58,18 +58,29 @@ Filename: "{app}\claw.exe"; Parameters: "open"; WorkingDir: "{app}"; Description
 [UninstallRun]
 ; while keycondom.exe is still there: take the folder of the command out of the PATH of the user (only that one entry)
 Filename: "{app}\keycondom.exe"; Parameters: "path --remove"; Flags: runhidden waituntilterminated; RunOnceId: "KeyCondomPathRemove"
+; then the command file keycondom.cmd (in the default place; the [Code] part below also does the place of KEYCONDOM_HOME)
+Filename: "{cmd}"; Parameters: "/C del /F /Q ""{%USERPROFILE}\.keycondom\bin\keycondom.cmd"""; Flags: runhidden waituntilterminated; RunOnceId: "KeyCondomCmdRemove"
+
+[UninstallDelete]
+Type: files; Name: "{%USERPROFILE}\.keycondom\bin\keycondom.cmd"
 
 [Code]
-// After the files are gone: remove the command file keycondom.cmd. The stored keys and the skill files stay, as before.
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  Home: String;
+// Remove the command file keycondom.cmd in the folder of KEYCONDOM_HOME (if set) and in the default folder. The stored keys
+// and the skill files stay, as before.
+procedure RemoveCommandFile(Home: String);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if Home <> '' then
   begin
-    Home := GetEnv('KEYCONDOM_HOME');
-    if Home = '' then Home := ExpandConstant('{%USERPROFILE}') + '\.keycondom';
     DeleteFile(Home + '\bin\keycondom.cmd');
     RemoveDir(Home + '\bin');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) or (CurUninstallStep = usPostUninstall) then
+  begin
+    RemoveCommandFile(GetEnv('KEYCONDOM_HOME'));
+    RemoveCommandFile(GetEnv('USERPROFILE') + '\.keycondom');
   end;
 end;

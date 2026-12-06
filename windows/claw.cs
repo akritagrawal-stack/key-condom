@@ -2569,6 +2569,27 @@ namespace KeyCondom
             f.Location = new Point(wa.Left + Math.Max(0, (wa.Width - f.Width) / 2), wa.Top + Math.Max(0, (wa.Height - f.Height) / 2));
         }
 
+        /// Browser arguments of both windows: the ones that the environment variable asks for (the option replaces the
+        /// variable, so it is copied here), and no GPU: the pages are plain, and a computer with no usable GPU still draws them.
+        public static string BrowserArguments()
+        {
+            string a = Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+            return ((a ?? "").Trim() + " --disable-gpu").Trim();
+        }
+
+        public static void Trace(string line)
+        {
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KEYCONDOM_WEBVIEW_TRACE"))) Out.Err("claw trace: " + line);
+        }
+
+        /// The web view is stuck: say why in one line and end the process (70), so that nobody waits at an empty window.
+        public static void Die(string line, int code, string dataDir)
+        {
+            Out.Err(line);
+            try { Directory.Delete(dataDir, true); } catch (Exception) { }
+            Environment.Exit(code);
+        }
+
         public static void Front(Form f)
         {
             try { f.TopMost = true; f.TopMost = false; f.Activate(); Native.ForceFront(f.Handle); } catch (Exception) { }
@@ -2818,7 +2839,11 @@ namespace KeyCondom
             return new Uri(page).AbsoluteUri + (q.Count > 0 ? "?" + string.Join("&", q.ToArray()) : "");
         }
 
-        /// The window stays hidden until the web view is ready: when it cannot start, no window shows and the code is 69.
+        string state = "starting";
+        System.Windows.Forms.Timer watchdog;
+
+        /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the
+        /// process with 70 and one line that says where it stopped. (Missing files and no runtime were refused before, with 69.)
         public async void Begin()
         {
             try
@@ -2828,8 +2853,19 @@ namespace KeyCondom
                 web.Dock = DockStyle.Fill;
                 web.DefaultBackgroundColor = BackColor;
                 Controls.Add(web);
-                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, null);
+                Show();
+                WebHost.Front(this);
+                watchdog = new System.Windows.Forms.Timer();
+                watchdog.Interval = 20000;
+                watchdog.Tick += delegate { WebHost.Die("claw app: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Start();
+                state = "creating the web view environment";
+                CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
+                options.AdditionalBrowserArguments = WebHost.BrowserArguments();
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+                state = "creating the web view";
                 await web.EnsureCoreWebView2Async(env);
+                state = "loading the page";
                 CoreWebView2 core = web.CoreWebView2;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
@@ -2840,20 +2876,23 @@ namespace KeyCondom
                 core.NewWindowRequested += OnNewWindow;
                 core.WebMessageReceived += OnMessage;
                 core.NavigationCompleted += OnNavigated;
+                core.ProcessFailed += delegate (object s, CoreWebView2ProcessFailedEventArgs e)
+                {
+                    Out.Err("claw app: a web view process failed (" + e.ProcessFailedKind + ", " + e.Reason + ", exit code " + e.ExitCode + ")");
+                };
                 core.DocumentTitleChanged += delegate
                 {
                     string t = core.DocumentTitle;
+                    WebHost.Trace("document title: " + t);
                     Text = (t != null && t.StartsWith("bridge ", StringComparison.Ordinal)) ? t : "Key Condom";
                 };
-                core.Navigate(Url());
-                Show();
-                WebHost.Front(this);
+                string url = Url();
+                WebHost.Trace("navigate to " + url);
+                core.Navigate(url);
             }
             catch (Exception ex)
             {
-                Out.Err("claw app: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")");
-                Code = WebHost.NoRuntime;
-                Application.ExitThread();
+                WebHost.Die("claw app: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
             }
         }
 
@@ -2870,7 +2909,9 @@ namespace KeyCondom
         // only the local page loads here: each other address is refused
         void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
         {
-            if (!IsOurPage(e.Uri)) e.Cancel = true;
+            bool ours = IsOurPage(e.Uri);
+            WebHost.Trace("navigation starting " + e.Uri + (ours ? "" : " (refused)"));
+            if (!ours) e.Cancel = true;
         }
 
         void OnNewWindow(object sender, CoreWebView2NewWindowRequestedEventArgs e)
@@ -2881,19 +2922,22 @@ namespace KeyCondom
         bool shotStarted;
         async void OnNavigated(object sender, CoreWebView2NavigationCompletedEventArgs e)
         {
-            if (shotStarted || string.IsNullOrEmpty(shotPath) || !e.IsSuccess) return;
+            WebHost.Trace("navigation completed: " + e.IsSuccess + " " + e.WebErrorStatus);
+            if (!e.IsSuccess)
+            {
+                Out.Err("claw app: the page did not load (" + e.WebErrorStatus + ")");
+                return;
+            }
+            state = "page loaded";
+            if (watchdog != null) watchdog.Stop();
+            if (shotStarted || string.IsNullOrEmpty(shotPath)) return;
             shotStarted = true;
             try
             {
                 await Task.Delay(3000);
                 string full = Path.GetFullPath(shotPath);
                 Directory.CreateDirectory(Path.GetDirectoryName(full));
-                using (MemoryStream ms = new MemoryStream())
-                {
-                    await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, ms);
-                    File.WriteAllBytes(full, ms.ToArray());
-                }
-                Code = 0;
+                Code = (await SaveShot(full)) ? 0 : 1;
             }
             catch (Exception ex)
             {
@@ -2901,6 +2945,42 @@ namespace KeyCondom
                 Code = 1;
             }
             Close();
+        }
+
+        /// The picture of the client area: from the web view; when that does not answer in 10 seconds, copied from the screen.
+        async Task<bool> SaveShot(string full)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    Task capture = web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, ms);
+                    Task first = await Task.WhenAny(capture, Task.Delay(10000));
+                    if (first == capture)
+                    {
+                        await capture;
+                        File.WriteAllBytes(full, ms.ToArray());
+                        return true;
+                    }
+                }
+                Out.Err("claw app: the web view gave no picture in 10 seconds, copying the screen");
+            }
+            catch (Exception ex) { Out.Err("claw app: the web view gave no picture (" + ex.GetType().Name + ": " + ex.Message + "), copying the screen"); }
+            try
+            {
+                Point o = web.PointToScreen(Point.Empty);
+                using (Bitmap bmp = new Bitmap(web.Width, web.Height))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(o, Point.Empty, bmp.Size);
+                    bmp.Save(full, ImageFormat.Png);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Out.Err("claw app: the screen could not be copied (" + ex.GetType().Name + ": " + ex.Message + ")");
+                return false;
+            }
         }
 
         // a message of the page: {id, op, args, rect}
@@ -3054,6 +3134,10 @@ namespace KeyCondom
             MinimizeBox = true;
         }
 
+        string state = "starting";
+        System.Windows.Forms.Timer watchdog;
+
+        /// The window shows at once, the web view starts after it. A web view that is not ready in 20 seconds ends the process with 70.
         public async void Begin()
         {
             try
@@ -3062,24 +3146,36 @@ namespace KeyCondom
                 web = new WebView2();
                 web.Dock = DockStyle.Fill;
                 Controls.Add(web);
+                Show();
+                WebHost.Front(this);
+                watchdog = new System.Windows.Forms.Timer();
+                watchdog.Interval = 20000;
+                watchdog.Tick += delegate { WebHost.Die("claw signin: the web view is not ready after 20 seconds (" + state + ")", 70, dataDir); };
+                watchdog.Start();
                 // the session lives in this folder only: it is deleted when the window is gone
-                env = await CoreWebView2Environment.CreateAsync(null, dataDir, null);
+                state = "creating the web view environment";
+                CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
+                options.AdditionalBrowserArguments = WebHost.BrowserArguments();
+                env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+                state = "creating the web view";
                 await web.EnsureCoreWebView2Async(env);
+                watchdog.Stop();
                 CoreWebView2 core = web.CoreWebView2;
                 core.Settings.IsStatusBarEnabled = false;
                 core.NewWindowRequested += OnNewWindow;
                 core.NavigationCompleted += OnNavigated;
+                core.ProcessFailed += delegate (object s, CoreWebView2ProcessFailedEventArgs e)
+                {
+                    Out.Err("claw signin: a web view process failed (" + e.ProcessFailedKind + ", " + e.Reason + ", exit code " + e.ExitCode + ")");
+                };
+                WebHost.Trace("navigate to " + url);
                 core.Navigate(url);
-                Show();
-                WebHost.Front(this);
                 string want = Environment.GetEnvironmentVariable("KEYCONDOM_TEST_PRESS");
                 if (!string.IsNullOrEmpty(want)) Press(want);
             }
             catch (Exception ex)
             {
-                Out.Err("claw signin: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")");
-                Code = WebHost.NoRuntime;
-                Application.ExitThread();
+                WebHost.Die("claw signin: the web view did not start (" + ex.GetType().Name + ": " + ex.Message + ")", WebHost.NoRuntime, dataDir);
             }
         }
 
@@ -3099,6 +3195,8 @@ namespace KeyCondom
         // the page is /embed/done: wait 0.6 seconds, then end with done
         void OnNavigated(object sender, CoreWebView2NavigationCompletedEventArgs e)
         {
+            WebHost.Trace("navigation completed: " + e.IsSuccess + " " + e.WebErrorStatus + " " + web.CoreWebView2.Source);
+            if (!e.IsSuccess) Out.Err("claw signin: a page did not load (" + e.WebErrorStatus + ")");
             if (done || !e.IsSuccess) return;
             Uri u;
             if (!Uri.TryCreate(web.CoreWebView2.Source, UriKind.Absolute, out u)) return;

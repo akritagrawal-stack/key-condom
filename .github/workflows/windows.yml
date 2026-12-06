@@ -157,6 +157,7 @@ jobs:
           & "$env:KEYCONDOM_HOME\bin\keycondom.cmd" list
           if ($LASTEXITCODE -ne 3) { throw "the sign-in gate must stop this command with exit 3, got $LASTEXITCODE" }
           Write-Host "INSTALLER PASS"
+          exit 0
       - name: Installer, PATH, command file and uninstall (R7)
         if: ${{ !cancelled() }}
         env:

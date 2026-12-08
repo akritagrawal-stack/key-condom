@@ -247,7 +247,7 @@ def e2e():
     shutil.rmtree(home, ignore_errors=True)
     env = dict(os.environ, KEYCONDOM_HOME=str(home))
     env.pop("PUBLIK_APP_TOKEN", None)
-    kc = [os.environ["KC_EXE"]] if os.environ.get("KC_EXE") else [sys.executable, str(ROOT / "keycondom.py")]
+    kc = kc_cmd()
     form, lenf = start_form()
     try:
         r = subprocess.run(kc + ["fields"], env=env, capture_output=True, text=True, timeout=60)
@@ -258,6 +258,9 @@ def e2e():
         check(r.returncode == 0 and "27 characters" in r.stdout and FAKE not in r.stdout + r.stderr,
               "keycondom grab --field 'Source key': exit 0, 27 characters, the key is not in the output")
         time.sleep(2.5)
+        if r.returncode == 0:
+            reapers = kc_workers(kc, kinds=("_reap",))
+            check(bool(reapers), "e2e: a _reap worker is running after grab (%s)" % (0 if not reapers else len(reapers)))
         shot("e2e-grab.png")
         r = subprocess.run(kc + ["paste", "t", "--field", "Target key", "--burn"], env=env, capture_output=True, text=True, timeout=90)
         print("keycondom paste:", r.returncode, r.stdout.strip(), r.stderr.strip())
@@ -271,7 +274,16 @@ def e2e():
         check(not store.exists() or not any(store.iterdir()), "the store holds no file after --burn")
         shot("e2e-paste.png")
     finally:
-        form.kill()
+        try:
+            r_stop = subprocess.run(kc + ["_stop"], env=env, capture_output=True, text=True, timeout=30, **QUIET)
+            check(r_stop.returncode == 0 and r_stop.stdout == "" and r_stop.stderr == "",
+                  "e2e cleanup: _stop exits 0 with no output (exit %s)" % r_stop.returncode)
+            gone = wait_for(lambda: kc_workers(kc) == [], 10, 0.3)
+            check(bool(gone), "e2e cleanup: no _reap or _clipclear worker left within 10 seconds (%s)" % (kc_workers(kc),))
+        except (OSError, subprocess.SubprocessError) as ex:
+            check(False, "e2e cleanup: _stop failed (%s)" % ex)
+        finally:
+            form.kill()
 
 
 # ---------------------------------------------------------------- Windows parity change: helpers
@@ -1337,6 +1349,7 @@ def demo():
         (spool / d).mkdir(parents=True)
     env = dict(os.environ, KEYCONDOM_HOME=str(home))
     env.pop("PUBLIK_APP_TOKEN", None)
+    kc = kc_cmd()
     form, lenf = start_form()
     try:
         fields = (claw_json("fields") or {}).get("fields", [])
@@ -1373,7 +1386,6 @@ def demo():
                 if daemon.poll() is None:
                     daemon.kill()
         # keycondom demo --phase on the test window
-        kc = [os.environ["KC_EXE"]] if os.environ.get("KC_EXE") else [sys.executable, str(ROOT / "keycondom.py")]
         shutil.rmtree(home / "claw", ignore_errors=True)
         for phase, f in (("grab", src), ("put", dst)):
             at = "%d,%d,%d,%d" % (f["x"], f["y"], f["w"], f["h"])
@@ -1391,6 +1403,10 @@ def demo():
         gone = wait_for(lambda: not pidf.exists() or not pidf.read_text().strip(), 12, 0.25)
         check(gone, "keycondom demo --phase: the daemon is gone within 12 seconds after the put phase")
     finally:
+        try:
+            subprocess.run(kc + ["_stop"], env=env, capture_output=True, text=True, timeout=30, **QUIET)
+        except (OSError, subprocess.SubprocessError):
+            pass
         form.kill()
 
 
@@ -1544,6 +1560,48 @@ def inside_dir(proc_exe, folder_canon):
     ap = canon_path(proc_exe)
     ad = folder_canon.rstrip("\\/")
     return ap == ad or ap.startswith(ad + "\\") or ap.startswith(ad + "/")
+
+
+def kc_cmd():
+    return [os.environ["KC_EXE"]] if os.environ.get("KC_EXE") else [sys.executable, str(ROOT / "keycondom.py")]
+
+
+def kc_workers(kc, kinds=("_reap", "_clipclear")):
+    """Return running worker processes (_reap / _clipclear) of kc, or None if the process query failed."""
+    procs = win_processes()
+    if procs is None:
+        return None
+    alt = "|".join(re.escape(k) for k in kinds)
+    pat = re.compile(r'(?:^|\s)["\']?(?:' + alt + r')["\']?(?:\s|$)')
+    is_exe = len(kc) == 1
+    exe_canon = canon_path(kc[0]) if is_exe else None
+    script_variants = set()
+    if not is_exe:
+        sp = str(kc[1])
+        for v in (sp, os.path.abspath(sp)):
+            script_variants.add(os.path.normcase(v.replace("\\", "/")))
+        try:
+            script_variants.add(os.path.normcase(os.path.realpath(sp).replace("\\", "/")))
+            script_variants.add(os.path.normcase(str(Path(sp).resolve()).replace("\\", "/")))
+        except OSError:
+            pass
+    out = []
+    my_pid = os.getpid()
+    for p in procs:
+        if not isinstance(p, dict) or p.get("ProcessId") == my_pid:
+            continue
+        cmd = p.get("CommandLine") or ""
+        if not pat.search(cmd):
+            continue
+        if is_exe:
+            pe = p.get("ExecutablePath")
+            if pe and canon_path(pe) == exe_canon:
+                out.append(p)
+        else:
+            cmd_norm = os.path.normcase(cmd.replace("\\", "/"))
+            if any(v in cmd_norm for v in script_variants):
+                out.append(p)
+    return out
 
 
 def reap_workers(exe_canon):
@@ -1766,6 +1824,24 @@ if __name__ == "__main__":
         tests[name]()
     finally:
         cleanup_webview_dirs(before_webview)
+        if name != "path":
+            kc = kc_cmd()
+            left = kc_workers(kc)
+            if left:
+                tmp_home = Path(tempfile.mkdtemp(prefix="kc-claw-stop-"))
+                try:
+                    senv = dict(os.environ, KEYCONDOM_HOME=str(tmp_home / ".keycondom"),
+                                PUBLIK_ORIGIN="http://127.0.0.1:9", PUBLIK_TELEMETRY="off")
+                    senv.pop("PUBLIK_APP_TOKEN", None)
+                    subprocess.run(kc + ["_stop"], env=senv, capture_output=True, text=True, timeout=30, **QUIET)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                finally:
+                    shutil.rmtree(tmp_home, ignore_errors=True)
+                wait_for(lambda: kc_workers(kc) == [], 10, 0.3)
+                left = kc_workers(kc)
+            if left:
+                check(False, "final cleanup: leftover keycondom worker(s) after mode %s: %s" % (name, left))
     if failed:
         print(f"{len(failed)} check(s) failed:\n  " + "\n  ".join(failed))
         sys.exit(1)

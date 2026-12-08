@@ -11,6 +11,7 @@ Tests that need a real Windows registry or a real claw.exe are skipped on other 
 reason in the skip message. The window tests are in windows/test_claw.py (group B).
 """
 import functools
+import hashlib
 import html
 import json
 import os
@@ -79,6 +80,9 @@ def program_copy(dest, token=False, fake_claw=False):
     return dest
 
 
+_env_scripts = []
+
+
 class Env:
     """One temp world: a program copy, a home folder, a KEYCONDOM_HOME."""
 
@@ -86,6 +90,7 @@ class Env:
         self.tmp = Path(tempfile.mkdtemp(prefix="kc-parity-"))
         tc.addCleanup(shutil.rmtree, self.tmp, True)
         self.prog = program_copy(self.tmp / "prog", token=token, fake_claw=fake_claw)
+        _env_scripts.append(self.prog / "keycondom.py")
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.kch = self.home / ".keycondom"
@@ -97,14 +102,37 @@ class Env:
                    PUBLIK_ORIGIN="http://127.0.0.1:%d" % free_port(), PYTHONIOENCODING="utf-8")
         env.update(extra)
         self.env = env
+        self._needs_stop = False
+        self._stopped = False
+        tc.addCleanup(self._cleanup_stop)
 
     def kc(self, *args, timeout=60, input=None, **env):
+        if not (args and args[0] == "_stop"):
+            self._stopped = False
+            if args and args[0] in ("grab", "paste", "onboard", "open", "demo", "_reap", "_clipclear"):
+                self._needs_stop = True
         e = dict(self.env)
         e.update(env)
         kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
-        return subprocess.run([sys.executable, str(self.prog / "keycondom.py"), *args], env=e,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout, **kw)
+        r = subprocess.run([sys.executable, str(self.prog / "keycondom.py"), *args], env=e,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, **kw)
+        if args and args[0] == "_stop" and r.returncode == 0:
+            self._stopped = True
+            self._needs_stop = False
+        return r
+
+    def stop(self):
+        if not (self.prog / "keycondom.py").exists():
+            return None
+        try:
+            return self.kc("_stop", timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _cleanup_stop(self):
+        if not self._stopped and (self._needs_stop or (self.kch / "index.json").exists() or (self.kch / "store").exists()):
+            self.stop()
 
     def kc_json(self, *args, **kw):
         r = self.kc(*args, **kw)
@@ -113,6 +141,186 @@ class Env:
         except ValueError:
             self.last_bad = r
             return r, None
+
+
+# ---- process inspection and clipboard helpers (R11)
+
+def norm_cmd_text(s):
+    t = s.replace("\\", "/")
+    return t.lower() if WIN else t
+
+
+def path_variants(p):
+    s = str(p)
+    out = {norm_cmd_text(s), norm_cmd_text(os.path.abspath(s))}
+    try:
+        out.add(norm_cmd_text(os.path.realpath(s)))
+        out.add(norm_cmd_text(str(Path(s).resolve())))
+    except OSError:
+        pass
+    parts = Path(s).parts
+    for i, part in enumerate(parts):
+        if part.startswith("kc-parity-"):
+            out.add(norm_cmd_text("/".join(parts[i:])))
+            break
+    return out
+
+
+def list_processes():
+    """Return list of (pid, cmdline) for running processes, or None if unavailable."""
+    if WIN:
+        ps = ("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
+              "Get-CimInstance Win32_Process | "
+              "Select-Object ProcessId,CommandLine | "
+              "ConvertTo-Json -Compress")
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30, creationflags=0x08000000,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None
+        raw = r.stdout.strip()
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None
+        out = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("ProcessId")
+            cmd = item.get("CommandLine") or ""
+            if isinstance(pid, int):
+                out.append((pid, cmd))
+        return out
+    try:
+        r = subprocess.run(
+            ["ps", "-axo", "pid=,command="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    out = []
+    for line in r.stdout.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        out.append((pid, parts[1]))
+    return out
+
+
+def match_worker_cmd(cmd, kinds=("_reap", "_clipclear"), key_name=None, digest=None):
+    if key_name is not None:
+        return bool(re.search(r'(?:^|\s)["\']?_reap["\']?\s+["\']?' + re.escape(key_name) + r'["\']?(?:\s|$)', cmd))
+    if digest is not None:
+        return bool(re.search(r'(?:^|\s)["\']?_clipclear["\']?\s+["\']?' + re.escape(digest) + r'["\']?(?:\s|$)', cmd))
+    alt = "|".join(re.escape(k) for k in kinds)
+    return bool(re.search(r'(?:^|\s)["\']?(?:' + alt + r')["\']?(?:\s|$)', cmd))
+
+
+def find_workers_for_paths(paths, kinds=("_reap", "_clipclear"), key_name=None, digest=None):
+    procs = list_processes()
+    if procs is None:
+        return None
+    variants = set()
+    for p in paths:
+        variants.update(path_variants(p))
+    my_pid = os.getpid()
+    found = []
+    for pid, cmd in procs:
+        if pid == my_pid:
+            continue
+        if not match_worker_cmd(cmd, kinds=kinds, key_name=key_name, digest=digest):
+            continue
+        cmd_norm = norm_cmd_text(cmd)
+        if any(v in cmd_norm for v in variants):
+            found.append((pid, cmd))
+    return found
+
+
+def find_workers(script_path, kinds=("_reap", "_clipclear"), key_name=None, digest=None):
+    return find_workers_for_paths([script_path], kinds=kinds, key_name=key_name, digest=digest)
+
+
+def wait_for_workers(script_path, kinds=("_reap", "_clipclear"), key_name=None, digest=None,
+                     want_present=True, timeout=10.0, step=0.2):
+    end = time.time() + timeout
+    last = None
+    while True:
+        last = find_workers(script_path, kinds=kinds, key_name=key_name, digest=digest)
+        if last is not None:
+            if want_present and len(last) > 0:
+                return last
+            if not want_present and len(last) == 0:
+                return last
+        if time.time() >= end:
+            return last
+        time.sleep(step)
+
+
+def clip_set(text):
+    if MAC:
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=15)
+        return
+    if WIN:
+        env = dict(os.environ, KC_TEST_CLIP=text)
+        ps = "Set-Clipboard -Value $env:KC_TEST_CLIP"
+        last = None
+        for _ in range(3):
+            last = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30, creationflags=0x08000000,
+            )
+            if last.returncode == 0:
+                return
+            time.sleep(0.15)
+        raise RuntimeError("Set-Clipboard failed (exit %s): %s" % (last.returncode, last.stderr.strip()))
+    raise RuntimeError("unsupported platform for clipboard test")
+
+
+def clip_get():
+    if MAC:
+        r = subprocess.run(["pbpaste"], capture_output=True, timeout=15)
+        if r.returncode != 0:
+            raise RuntimeError("pbpaste failed (exit %s): %s" % (r.returncode, r.stderr.decode("utf-8", "replace")))
+        return r.stdout.decode("utf-8", "replace")
+    if WIN:
+        ps = ("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
+              "$v = Get-Clipboard -Raw; "
+              "if ($null -ne $v) { [Console]::Out.Write($v) }")
+        last = None
+        for _ in range(3):
+            last = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30, creationflags=0x08000000,
+            )
+            if last.returncode == 0:
+                return last.stdout
+            time.sleep(0.15)
+        raise RuntimeError("Get-Clipboard failed (exit %s): %s" % (last.returncode, last.stderr.strip()))
+    raise RuntimeError("unsupported platform for clipboard test")
 
 
 # ---- Windows registry (the real one; saved and restored to the exact value and type)
@@ -799,6 +1007,33 @@ def work_dir():
 def tearDownModule():
     if "d" in _work:
         shutil.rmtree(_work["d"], ignore_errors=True)
+    checkout_kc = ROOT / "keycondom.py"
+    targets = [checkout_kc] + list(_env_scripts)
+    left = find_workers_for_paths(targets)
+    if left:
+        tmp_home = Path(tempfile.mkdtemp(prefix="kc-modstop-"))
+        try:
+            env = dict(os.environ, HOME=str(tmp_home), USERPROFILE=str(tmp_home),
+                       KEYCONDOM_HOME=str(tmp_home / ".keycondom"),
+                       PUBLIK_ORIGIN="http://127.0.0.1:9", PUBLIK_TELEMETRY="off")
+            env.pop("PUBLIK_APP_TOKEN", None)
+            stop_scripts = [checkout_kc] + [s for s in _env_scripts if s.exists()]
+            for sc in stop_scripts:
+                try:
+                    subprocess.run([sys.executable, str(sc), "_stop"], env=env,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+        end = time.time() + 10
+        while time.time() < end:
+            left = find_workers_for_paths(targets)
+            if not left:
+                break
+            time.sleep(0.2)
+    if left:
+        raise AssertionError("leftover keycondom worker(s) after module teardown: %r" % (left,))
 
 
 @functools.lru_cache(maxsize=None)
@@ -1278,6 +1513,7 @@ class PublikTests(unittest.TestCase):
     def test_r5_3_onboard_skips_step_one_when_signed_in(self):
         # the control: unclaimed, step 1 runs and prints the sign-in link, then ends at the limit
         e = world(self, self.srv, limit=3)
+        self.addCleanup(e.stop)
         r = e.kc("onboard", timeout=90)
         self.assertIn("ABCD-1234", r.stdout + r.stderr, "control: step 1 must show the sign-in link when not signed in")
         # claimed: step 1 is skipped
@@ -1285,6 +1521,7 @@ class PublikTests(unittest.TestCase):
         self.addCleanup(srv2.close)
         srv2.state = "claimed"
         e2 = world(self, srv2, limit=3)
+        self.addCleanup(e2.stop)
         r2 = e2.kc("onboard", timeout=90)
         out = r2.stdout + r2.stderr
         self.assertNotIn("ABCD-1234", out, "step 1 must be skipped when the person is signed in")
@@ -1357,6 +1594,7 @@ class PublikTests(unittest.TestCase):
     def test_r5_4_open_runs_onboard_when_the_app_window_cannot_open(self):
         helper_can_exist(self)
         e = world(self, self.srv, helper=True, webview=0, app=69, limit=30)
+        self.addCleanup(e.stop)
         p = self.open_proc(e)
         self.addCleanup(kill_tree, p)
         end = time.time() + 40
@@ -1370,6 +1608,7 @@ class PublikTests(unittest.TestCase):
     def test_r5_4_open_stops_after_the_app_window_when_it_ends_normally(self):
         helper_can_exist(self)
         e = world(self, self.srv, helper=True, webview=0, app=0, limit=30)
+        self.addCleanup(e.stop)
         t0 = time.time()
         r = e.kc("open", timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1430,6 +1669,106 @@ class StopTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(r2.stdout, "")
         self.assertEqual(r2.stderr, "")
+
+    @unittest.skipUnless(WIN, "storing a key on macOS uses the real Keychain and this harness has no fake keychain")
+    def test_stop_ends_reap_worker(self):
+        e = Env(self)
+        self.addCleanup(e.kc, "_stop")
+        fake_key = "sk-test-FAKE-0001"
+        r = e.kc("grab", "--stdin", "--prefix", "sk-", "kc_parity_reap", input=fake_key + "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(fake_key, r.stdout + r.stderr)
+        script = e.prog / "keycondom.py"
+        workers = wait_for_workers(script, kinds=("_reap",), key_name="kc_parity_reap", want_present=True, timeout=5.0)
+        self.assertIsNotNone(workers, "could not read running process command lines")
+        self.assertTrue(workers, "expected a _reap worker for kc_parity_reap after grab")
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        remaining = wait_for_workers(script, kinds=("_reap",), want_present=False, timeout=10.0)
+        self.assertEqual(remaining, [], "expected no _reap worker left within 10 seconds after _stop: %r" % (remaining,))
+
+    def _start_clipclear_worker(self, e, digest, seconds=600):
+        script = e.prog / "keycondom.py"
+        kw = {"creationflags": 0x08000000} if WIN else {}
+        e._needs_stop = True
+        e._stopped = False
+        worker = subprocess.Popen(
+            [sys.executable, str(script), "_clipclear", digest, str(seconds)],
+            env=dict(e.env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **kw,
+        )
+        reaped = threading.Event()
+
+        def _reap():
+            worker.wait()
+            reaped.set()
+
+        reaper = threading.Thread(target=_reap, daemon=True)
+        reaper.start()
+
+        def _cleanup_worker():
+            if worker.poll() is None:
+                kill_tree(worker)
+            reaper.join(timeout=5)
+
+        self.addCleanup(_cleanup_worker)
+        self.addCleanup(e.stop)
+        seen = wait_for_workers(script, kinds=("_clipclear",), digest=digest, want_present=True, timeout=5.0)
+        self.assertIsNotNone(seen, "could not read running process command lines")
+        self.assertTrue(seen, "expected the _clipclear worker to be running")
+        time.sleep(0.3)
+        self.assertIsNone(worker.poll(), "the _clipclear worker exited before _stop ran (exit %s)" % worker.poll())
+        return worker, reaped
+
+    @unittest.skipUnless(
+        os.environ.get("GITHUB_ACTIONS") == "true",
+        "changes the real clipboard; runs only when GITHUB_ACTIONS is 'true'",
+    )
+    @unittest.skipUnless(MAC or WIN, "clipboard check requires macOS (pbcopy/pbpaste) or Windows (PowerShell)")
+    def test_stop_clears_matching_clipboard_and_ends_clipclear_worker(self):
+        e = Env(self)
+        text = "kc-fake-clip-match-%d-%d" % (os.getpid(), time.time_ns())
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        clip_set(text)
+        self.assertEqual(clip_get(), text, "clipboard did not hold the fake text before _stop")
+        worker, reaped = self._start_clipclear_worker(e, digest, seconds=600)
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(clip_get(), "", "clipboard must be empty after _stop when digest matches")
+        self.assertTrue(reaped.wait(10.0), "the _clipclear worker did not exit within 10 seconds")
+        remaining = wait_for_workers(e.prog / "keycondom.py", kinds=("_clipclear",), digest=digest,
+                                     want_present=False, timeout=10.0)
+        self.assertEqual(remaining, [], "expected no _clipclear worker left within 10 seconds: %r" % (remaining,))
+
+    @unittest.skipUnless(
+        os.environ.get("GITHUB_ACTIONS") == "true",
+        "changes the real clipboard; runs only when GITHUB_ACTIONS is 'true'",
+    )
+    @unittest.skipUnless(MAC or WIN, "clipboard check requires macOS (pbcopy/pbpaste) or Windows (PowerShell)")
+    def test_stop_keeps_different_clipboard_and_ends_clipclear_worker(self):
+        e = Env(self)
+        old_text = "kc-fake-clip-old-%d-%d" % (os.getpid(), time.time_ns())
+        other_text = "kc-fake-clip-other-%d-%d" % (os.getpid(), time.time_ns())
+        digest = hashlib.sha256(old_text.encode("utf-8")).hexdigest()
+        clip_set(other_text)
+        self.assertEqual(clip_get(), other_text, "clipboard did not hold the other fake text before _stop")
+        worker, reaped = self._start_clipclear_worker(e, digest, seconds=600)
+        r = e.kc("_stop")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(clip_get(), other_text, "clipboard must stay unchanged after _stop when digest differs")
+        self.assertTrue(reaped.wait(10.0), "the _clipclear worker did not exit within 10 seconds")
+        remaining = wait_for_workers(e.prog / "keycondom.py", kinds=("_clipclear",), digest=digest,
+                                     want_present=False, timeout=10.0)
+        self.assertEqual(remaining, [], "expected no _clipclear worker left within 10 seconds: %r" % (remaining,))
 
 
 class AgentWindowsTests(unittest.TestCase):

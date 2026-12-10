@@ -22,8 +22,9 @@ SERVICE = "keycondom"
 HOME = Path(os.environ.get("KEYCONDOM_HOME", str(Path.home() / ".keycondom")))
 INDEX = HOME / "index.json"
 DEFAULT_TTL_MIN = 15
-CLIP_CLEAR_S = 30
 WIN = sys.platform == "win32"
+# Windows: an agent in a desktop app presses Ctrl+V itself after a model round trip, often more than 30 s
+CLIP_CLEAR_S = 60 if WIN else 30
 FROZEN = getattr(sys, "frozen", False)      # the Windows installer ships this file as keycondom.exe, with Python inside
 BASE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 CLAW = BASE / ("claw.exe" if WIN else "claw")
@@ -291,6 +292,36 @@ def own_app(info):
     return bool(info and info.get("front") and info["front"]["pid"] in ancestors())
 
 
+OWN_APP_HINT = ' Or name the target app: --app "Name" (its process name or a part of its window title).'
+
+
+def bring_app(app):
+    """Bring the target app to the front. An agent in a desktop app (Claude, Codex) holds the foreground
+    while its command runs, so the app the agent just clicked is behind it. The agent's own windows are never picked."""
+    if WIN:
+        r = claw_json("raise", app, ",".join(str(p) for p in sorted(ancestors())))
+        if not r or not r.get("ok"):
+            why = (r or {}).get("error") or "no answer from the helper"
+            die(f'no window of "{app}" came to the front ({why}). '
+                "Use its process name (for example iris) or a part of its window title.")
+        time.sleep(0.3)     # the app gives the focus back to its last field
+        return r
+    if subprocess.run(["open", "-a", app], capture_output=True).returncode != 0:
+        die(f'no app named "{app}"')
+    time.sleep(0.5)
+    return {"ok": True, "name": app}
+
+
+def read_stdin():
+    """The key from stdin. Bytes first: Windows PowerShell can put a byte order mark (UTF-8 or UTF-16) before the text."""
+    if sys.stdin is None:
+        die("there is no stdin")
+    data = sys.stdin.buffer.read()
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
+
+
 def spot(info, small=False):
     """Where the claw goes: the focused element, or the mouse pointer."""
     if not info:
@@ -531,6 +562,11 @@ def skill_text():
          "```\n\nUse single quotes around the `sh -c` or `powershell -Command` script. "
          "Use the `sh` form only where `sh` exists, for example in Git Bash. The output is masked."),
         ("`~/.local/bin/keycondom`", f"`{BIN}`"),
+        ("4. Run `keycondom paste NAME`. Key Condom presses Cmd+V itself.",
+         "4. Run `keycondom paste NAME`. Key Condom presses Cmd+V itself. If you run in a desktop app (Claude, Codex), "
+         "your own window is in front while the command runs: run `keycondom paste NAME --app \"APP\"` instead, with the "
+         "process name or a part of the window title of the target app. Key Condom brings that app to the front first."),
+        ("press Cmd+V in 30 seconds or less.", f"press Cmd+V in {CLIP_CLEAR_S} seconds or less."),
         ("Cmd+V", "Ctrl+V"),
     ):
         text = text.replace(old, new)
@@ -755,12 +791,16 @@ def cmd_update(a):
 
 def cmd_grab(a):
     check_name(a.name)
+    if a.app and not a.field:
+        die("--app goes with --field")
+    if a.app:
+        bring_app(a.app)
     info = claw_json("rect") if claw_on() or a.field else None
     where = None
     if a.field:
         need_permission(info)
         if own_app(info):
-            die("the front app is the terminal of the agent. Bring the app with the key to the front.")
+            die("the front app is the terminal of the agent. Bring the app with the key to the front." + OWN_APP_HINT)
         hit = claw_json("focus", a.field) if a.field != "focused" else info.get("focus")
         if not hit or hit.get("ok") is False:
             die(f'no field matches "{a.field}". Run: keycondom fields')
@@ -769,7 +809,7 @@ def cmd_grab(a):
         secret = r.stdout.decode(errors="replace").strip()
         source = "the field"
     else:
-        secret = (sys.stdin.read() if a.stdin else clip_get()).strip()
+        secret = (read_stdin() if a.stdin else clip_get()).strip()
         source = "stdin" if a.stdin else "the clipboard"
         if not a.stdin:
             where = spot(info, small=True)
@@ -819,26 +859,34 @@ def arrived_soon(sel, secret, seconds=2.0):
 
 def cmd_paste(a):
     secret = need(a.name)
-    info = claw_json("rect") if claw_on() or a.field else None
+    if a.app:
+        bring_app(a.app)
+    info = claw_json("rect") if claw_on() or a.field or a.app else None
     trusted = bool(info and info.get("trusted"))
     if a.field:
         need_permission(info)
         if own_app(info):
-            die("the front app is the terminal of the agent. Bring the target app to the front.")
+            die("the front app is the terminal of the agent. Bring the target app to the front." + OWN_APP_HINT)
         hit = claw_json("focus", a.field)
         if not hit or not hit.get("ok"):
             die(f'no field matches "{a.field}". Run: keycondom fields')
         info = claw_json("rect")
     focus = (info or {}).get("focus")
     # Key Condom presses the paste key itself only if it is sure that a text field of another app has the focus.
-    auto = trusted and focus and focus.get("editable") and not own_app(info) and not a.manual
+    # One exception: the agent named the app with --app, and that app does not show its focus to the system
+    # (an Electron app shows no focus, or only its page as a whole). The agent clicked the field; the check
+    # below says if the key arrived.
+    named_unknown = bool(a.app and (not focus or (focus.get("document") and not focus.get("editable"))))
+    auto = trusted and (named_unknown or (focus and focus.get("editable"))) and not own_app(info) and not a.manual
     opened = claw_send("put", wait=4.0, name=a.name, len=len(secret), **spot(info)) if info else False
     clip_set(secret)
     if auto:
         sel = a.field or "focused"
         subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
         time.sleep(0.35)
-        ok = arrived_soon(sel, secret)
+        # the field of an app that shows only its page cannot be read back: reading the page would say "not there"
+        # and a second paste would double the key
+        ok = None if named_unknown else arrived_soon(sel, secret)
         if ok is False:     # the paste key went to a different place: give the field the focus again, one more time
             if a.field:
                 claw_json("focus", a.field)
@@ -849,17 +897,21 @@ def cmd_paste(a):
             ok = arrived_soon(sel, secret)
         if sha(clip_get()) == sha(secret):
             clip_set("")
-        label = focus.get("label") or focus.get("role")
+        label = (focus or {}).get("label") or (focus or {}).get("role") or "focused field"
         if ok is False:
             die(f'the key "{a.name}" did not arrive in the field "{label}". The clipboard is clear. '
                 "The stored key is still here. Click the field and run the command again.", 4)
-        msg = f'Pasted "{a.name}" into the field "{label}" of {info["front"]["name"]}. The clipboard is clear.'
-        msg += " Checked: the field holds the key." if ok else " The field does not let Key Condom read it back, thus this is not checked."
+        if named_unknown:
+            msg = (f'Pasted "{a.name}" into the focused field of {info["front"]["name"]}. The clipboard is clear. '
+                   "This app does not let Key Condom see its fields, thus this is not checked: look at the field.")
+        else:
+            msg = f'Pasted "{a.name}" into the field "{label}" of {info["front"]["name"]}. The clipboard is clear.'
+            msg += " Checked: the field holds the key." if ok else " The field does not let Key Condom read it back, thus this is not checked."
     else:
         spawn("_clipclear", sha(secret), str(a.clear))
         why = ""
         if own_app(info):
-            why = " (The front app is the terminal of the agent.)"
+            why = " (The front app is the terminal of the agent." + OWN_APP_HINT + ")"
         elif info and not trusted:
             why = " (No Accessibility permission: run keycondom setup.)"
         elif info and not a.manual:
@@ -874,13 +926,23 @@ def cmd_paste(a):
 
 
 def cmd_fields(a):
+    if a.app:
+        bring_app(a.app)
     info = claw_json("rect")
     need_permission(info)
     if own_app(info):
-        die("the front app is the terminal of the agent. Bring the target app to the front.")
-    fields = (claw_json("fields") or {}).get("fields", [])
+        die("the front app is the terminal of the agent. Bring the target app to the front." + OWN_APP_HINT)
+    found = claw_json("fields") or {}
+    fields = found.get("fields", [])
     if not fields:
-        print(f'No text fields found in {info["front"]["name"]}.')
+        msg = f'No text fields found in {info["front"]["name"]}.'
+        if found.get("timeout") or found.get("web") or not found:
+            app = info["front"]["name"]
+            if WIN and info["front"].get("bundle"):
+                app = re.sub(r"\.exe$", "", info["front"]["bundle"], flags=re.I)
+            msg += (" This app does not show its fields to the system (Electron apps often do not). "
+                    f'Click the field, then run: keycondom paste NAME --app "{app}"')
+        print(msg)
         return
     print(f'Text fields in {info["front"]["name"]}:')
     for i, f in enumerate(fields, 1):
@@ -1321,6 +1383,7 @@ def main():
     s.add_argument("name")
     s.add_argument("--stdin", action="store_true", help="read the key from stdin, not the clipboard")
     s.add_argument("--field", help='read the key from a field of the front app: a number or label from "keycondom fields", or "focused"')
+    s.add_argument("--app", help="with --field: first bring this app to the front (process name or a part of the window title)")
     s.add_argument("--prefix", help="refuse the value if it does not start with this text (example: sk-)")
     s.add_argument("--ttl", type=int, default=DEFAULT_TTL_MIN, help="minutes before the key is deleted (default 15)")
     s.add_argument("--multiline", action="store_true", help="accept a value with more than one line")
@@ -1329,8 +1392,10 @@ def main():
     s = sub.add_parser("paste", help="paste the key into the focused text field of the front app")
     s.add_argument("name")
     s.add_argument("--field", help='first give the focus to this field: a number or label from "keycondom fields"')
+    s.add_argument("--app", help="first bring this app to the front (process name or a part of the window title); "
+                                 "use it when the agent runs in a desktop app such as Claude")
     s.add_argument("--manual", action="store_true", help=f"do not press {PASTE_KEY}; only put the key on the clipboard")
-    s.add_argument("--clear", type=int, default=CLIP_CLEAR_S, help="seconds before the clipboard clears (default 30)")
+    s.add_argument("--clear", type=int, default=CLIP_CLEAR_S, help=f"seconds before the clipboard clears (default {CLIP_CLEAR_S})")
     s.add_argument("--burn", action="store_true", help="delete the stored key after this use")
     s.set_defaults(fn=cmd_paste)
 
@@ -1346,7 +1411,9 @@ def main():
     s.add_argument("cmd", nargs=argparse.REMAINDER)
     s.set_defaults(fn=cmd_run)
 
-    sub.add_parser("fields", help="list the text fields of the front app (labels only)").set_defaults(fn=cmd_fields)
+    s = sub.add_parser("fields", help="list the text fields of the front app (labels only)")
+    s.add_argument("--app", help="first bring this app to the front (process name or a part of the window title)")
+    s.set_defaults(fn=cmd_fields)
     sub.add_parser("status", help="JSON status for the app window").set_defaults(fn=cmd_status)
     s_int = sub.add_parser("integrate", help="Add Key Condom to Claude Code and/or Codex")
     s_int.add_argument("--claude", action="store_true")

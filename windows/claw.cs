@@ -7,9 +7,10 @@
 //
 // Modes:
 //   claw daemon            the overlay; takes commands from %USERPROFILE%\.keycondom\claw\in
-//   claw rect              JSON: front app, mouse, focused element
-//   claw fields            JSON: text fields of the front window (labels only, never values)
+//   claw rect              JSON: front app, mouse, focused element (only an element of the front app)
+//   claw fields            JSON: text fields of the front window (labels only, never values); gives up after 6 s
 //   claw focus <sel>       give the focus to a field (index or part of the label)
+//   claw raise <app> [pids] bring the top window of an app (process name, app name or title) to the front, never one of pids
 //   claw value <sel>       write the value of a field to stdout (for keycondom only)
 //   claw pastekey          press Ctrl+V
 //   claw trust             {"trusted": true}: Windows needs no permission
@@ -1629,6 +1630,12 @@ namespace KeyCondom
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
         [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+        public delegate bool EnumProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int flags);
@@ -1877,8 +1884,11 @@ namespace KeyCondom
             try { secure = e.Current.IsPassword; } catch (Exception) { }
             Field fd = new Field();
             fd.E = e; fd.Raw = raw;
+            bool doc = false;
+            try { doc = e.Current.ControlType == ControlType.Document; } catch (Exception) { }
             fd.D = Out.Dict("x", f.X, "y", f.Y, "w", f.Width, "h", f.Height, "role", Role(e),
-                            "subrole", secure ? "AXSecureTextField" : "", "label", Label(e), "editable", IsEditable(e));
+                            "subrole", secure ? "AXSecureTextField" : "", "label", Label(e), "editable", IsEditable(e),
+                            "document", doc);
             return fd;
         }
 
@@ -1886,13 +1896,27 @@ namespace KeyCondom
         {
             try { return AutomationElement.FocusedElement; } catch (Exception) { return null; }
         }
-        static AutomationElement Focused(IntPtr front)
+        /// The focused element, only if it belongs to the app of `front` (its process or a child of it, such as a
+        /// WebView2 or browser helper). UI Automation can report the focus of another window, for example the
+        /// agent's own app that took the foreground back: that element is never the target.
+        static AutomationElement OwnFocus(IntPtr front)
         {
             AutomationElement e = GetFocused();
+            if (e == null) return null;
+            uint pid;
+            Native.GetWindowThreadProcessId(front, out pid);
+            int ep;
+            try { ep = e.Current.ProcessId; } catch (Exception) { return null; }
+            if ((uint)ep == pid || Procs.Chain((uint)ep).Contains(pid)) return e;
+            return null;
+        }
+        static AutomationElement Focused(IntPtr front)
+        {
+            AutomationElement e = OwnFocus(front);
             if ((e == null || !IsEditable(e)) && IsWebWindow(front))
             {
                 Thread.Sleep(400);
-                AutomationElement again = GetFocused();
+                AutomationElement again = OwnFocus(front);
                 if (again != null) e = again;
             }
             return e;
@@ -2027,17 +2051,109 @@ namespace KeyCondom
             return 0;
         }
 
+        /// Some apps (Electron) can block a UI Automation search for minutes. The search runs on its own
+        /// thread; past the limit the answer is "no fields" with timeout = true, and the thread is left behind.
+        const int FieldsLimitMs = 6000;
+        static List<Field> FindFieldsWithin(IntPtr front, out bool timedOut)
+        {
+            List<Field> found = null;
+            Thread t = new Thread(() => { try { found = FindFields(front); } catch (Exception) { found = new List<Field>(); } });
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.MTA);
+            t.Start();
+            timedOut = !t.Join(FieldsLimitMs);
+            return timedOut || found == null ? new List<Field>() : found;
+        }
+
         public static int CmdFields()
         {
+            IntPtr fg = Native.GetForegroundWindow();
+            bool timedOut;
             List<object> list = new List<object>();
-            foreach (Field f in FindFields(Native.GetForegroundWindow())) list.Add(f.D);
-            Out.Emit(Out.Dict("trusted", true, "fields", list));
+            foreach (Field f in FindFieldsWithin(fg, out timedOut)) list.Add(f.D);
+            Out.Emit(Out.Dict("trusted", true, "fields", list, "timeout", timedOut, "web", fg != IntPtr.Zero && IsWebWindow(fg)));
+            return 0;
+        }
+
+        static string TitleOf(IntPtr h)
+        {
+            StringBuilder sb = new StringBuilder(512);
+            Native.GetWindowText(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+        static bool Cloaked(IntPtr h)
+        {
+            int v;
+            try { return Native.DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v != 0; } catch (Exception) { return false; }   // DWMWA_CLOAKED
+        }
+
+        /// claw raise <app> [pid,pid,...]: bring the top window of an app to the front. <app> is a process name
+        /// ("iris" or "iris.exe"), or a part of the app name or of the window title. The pids (the agent and its
+        /// parents) are never picked: their window is the one in front while the agent runs a command.
+        public static int CmdRaise(string query, string skipArg)
+        {
+            HashSet<uint> skip = new HashSet<uint>();
+            skip.Add((uint)Process.GetCurrentProcess().Id);
+            if (!string.IsNullOrEmpty(skipArg))
+                foreach (string s in skipArg.Split(','))
+                {
+                    uint v;
+                    if (uint.TryParse(s.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out v)) skip.Add(v);
+                }
+            string want = query.Trim().ToLowerInvariant();
+            if (want.EndsWith(".exe")) want = want.Substring(0, want.Length - 4);
+            if (want.Length == 0) { Out.Emit(Out.Dict("ok", false, "error", "no app name")); return 0; }
+            Dictionary<uint, string[]> names = new Dictionary<uint, string[]>();
+            // the best match wins: process name, then app name, then window title; in each, the top window
+            IntPtr[] best = new IntPtr[3];
+            uint[] bestPid = new uint[3];
+            string[] bestTitle = new string[3];
+            Native.EnumWindows((h, l) =>      // top of the z-order first
+            {
+                if (!Native.IsWindowVisible(h) || Cloaked(h)) return true;
+                int ex = Native.GetWindowLong(h, -20);
+                if ((ex & 0x80) != 0 || (ex & 0x20) != 0 || (ex & 0x08000000) != 0) return true;   // tool, click-through, no-activate (overlays)
+                RECT r;
+                if (!Native.GetWindowRect(h, out r) || r.Right - r.Left < 40 || r.Bottom - r.Top < 20) return true;
+                uint pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (skip.Contains(pid)) return true;
+                string[] n;
+                if (!names.TryGetValue(pid, out n))
+                {
+                    string exe;
+                    string app = AppName((int)pid, out exe);
+                    n = new string[] { exe.ToLowerInvariant().Replace(".exe", ""), app.ToLowerInvariant() };
+                    names[pid] = n;
+                }
+                string title = TitleOf(h);
+                int rank = n[0] == want ? 0 : n[1].Contains(want) ? 1 : title.ToLowerInvariant().Contains(want) ? 2 : -1;
+                if (rank >= 0 && best[rank] == IntPtr.Zero) { best[rank] = h; bestPid[rank] = pid; bestTitle[rank] = title; }
+                return best[0] == IntPtr.Zero;
+            }, IntPtr.Zero);
+            int k = best[0] != IntPtr.Zero ? 0 : best[1] != IntPtr.Zero ? 1 : 2;
+            IntPtr hit = best[k];
+            uint hitPid = bestPid[k];
+            string hitTitle = bestTitle[k] ?? "";
+            if (hit == IntPtr.Zero) { Out.Emit(Out.Dict("ok", false, "error", "no window")); return 0; }
+            if (Native.IsIconic(hit)) Native.ShowWindow(hit, 9);    // SW_RESTORE
+            Native.ForceFront(hit);
+            for (int i = 0; i < 20 && Native.GetForegroundWindow() != hit; i++)
+            {
+                Thread.Sleep(50);
+                if (i == 6) Native.ForceFront(hit);
+            }
+            bool front = Native.GetForegroundWindow() == hit;
+            string exe2;
+            Out.Emit(Out.Dict("ok", front, "pid", (int)hitPid, "name", AppName((int)hitPid, out exe2), "title", hitTitle,
+                              "error", front ? "" : "the window did not come to the front"));
             return 0;
         }
 
         public static int CmdFocus(string sel)
         {
-            Field f = Pick(FindFields(Native.GetForegroundWindow()), sel);
+            bool timedOut;
+            Field f = Pick(FindFieldsWithin(Native.GetForegroundWindow(), out timedOut), sel);
             if (f == null) { Out.Emit(Out.Dict("ok", false, "error", "no field matches")); return 0; }
             string method = "uia";
             try { f.E.SetFocus(); } catch (Exception) { }
@@ -2070,7 +2186,7 @@ namespace KeyCondom
             if (fg == IntPtr.Zero) return 2;
             AutomationElement e;
             if (sel == "focused") e = Focused(fg);
-            else { Field f = Pick(FindFields(fg), sel); e = f == null ? null : f.E; }
+            else { bool timedOut; Field f = Pick(FindFieldsWithin(fg, out timedOut), sel); e = f == null ? null : f.E; }
             if (e == null) return 3;
             string v = ValueOf(e);
             if (string.IsNullOrEmpty(v))
@@ -2186,7 +2302,13 @@ namespace KeyCondom
         /// process with an old number: the chain stops there.
         public static int Ancestors(string arg)
         {
-            uint pid = uint.Parse(arg, CultureInfo.InvariantCulture);
+            List<object> chain = new List<object>();
+            foreach (uint p in Chain(uint.Parse(arg, CultureInfo.InvariantCulture))) chain.Add((long)p);
+            Out.Emit(chain);
+            return 0;
+        }
+        public static List<uint> Chain(uint pid)
+        {
             Dictionary<uint, uint> parent = new Dictionary<uint, uint>();
             IntPtr snap = Native.CreateToolhelp32Snapshot(2, 0);
             if (snap != IntPtr.Zero && snap != new IntPtr(-1))
@@ -2199,13 +2321,13 @@ namespace KeyCondom
                 }
                 Native.CloseHandle(snap);
             }
-            List<object> chain = new List<object>();
+            List<uint> chain = new List<uint>();
             HashSet<uint> seen = new HashSet<uint>();
             uint cur = pid;
             long curTime = Created(cur);
             while (cur != 0 && !seen.Contains(cur))
             {
-                chain.Add((long)cur);
+                chain.Add(cur);
                 seen.Add(cur);
                 uint pp;
                 if (!parent.TryGetValue(cur, out pp) || pp == 0) break;
@@ -2213,8 +2335,7 @@ namespace KeyCondom
                 if (pt != 0 && curTime != 0 && pt > curTime) break;
                 cur = pp; curTime = pt;
             }
-            Out.Emit(chain);
-            return 0;
+            return chain;
         }
     }
 
@@ -4077,6 +4198,7 @@ namespace KeyCondom
                     case "rect": return Ax.CmdRect();
                     case "fields": return Ax.CmdFields();
                     case "focus": if (args.Length > 1) return Ax.CmdFocus(args[1]); break;
+                    case "raise": if (args.Length > 1) return Ax.CmdRaise(args[1], args.Length > 2 ? args[2] : ""); break;
                     case "value": if (args.Length > 1) return Ax.CmdValue(args[1]); break;
                     case "pastekey": return Ax.PasteKey();
                     case "trust": Out.Emit(Out.Dict("trusted", true)); return 0;
@@ -4096,7 +4218,7 @@ namespace KeyCondom
                 Out.Err("claw: " + e.GetType().Name + ": " + e.Message);
                 return 1;
             }
-            Out.Err("usage: claw daemon|rect|fields|focus <sel>|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|frames <dir>|app|open|webview|signin <url>");
+            Out.Err("usage: claw daemon|rect|fields|focus <sel>|raise <app> [pids]|value <sel>|pastekey|trust|clipget|clipset|clipclear|ancestors <pid>|frames <dir>|app|open|webview|signin <url>");
             return 64;
         }
     }

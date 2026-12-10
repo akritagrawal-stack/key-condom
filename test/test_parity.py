@@ -1432,6 +1432,58 @@ class StopTests(unittest.TestCase):
         self.assertEqual(r2.stderr, "")
 
 
+class AgentWindowsTests(unittest.TestCase):
+    """What an agent on Windows meets: a PowerShell pipe that starts with a byte order mark, a model round trip
+    before its own paste key, and a desktop app that holds the foreground."""
+
+    def grab_bytes(self, e, data, name):
+        return subprocess.run([sys.executable, str(e.prog / "keycondom.py"), "grab", "--stdin", "--prefix", "sk-test-", name],
+                              env=e.env, input=data, capture_output=True, timeout=60)
+
+    @unittest.skipUnless(WIN, "storing a key on macOS uses the real Keychain and this harness has no fake keychain")
+    def test_byte_order_marks_are_not_part_of_the_key(self):
+        e = Env(self)
+        self.addCleanup(e.kc, "_stop")
+        fake = "sk-test-FAKE-BOM-0000"
+        for name, data in (("kc_bom8", b"\xef\xbb\xbf" + fake.encode() + b"\r\n"),
+                           ("kc_bom16", fake.encode("utf-16") + "\r\n".encode("utf-16-le")),
+                           ("kc_plain", fake.encode() + b"\n")):
+            r = self.grab_bytes(e, data, name)
+            out = (r.stdout + r.stderr).decode("utf-8", "replace")
+            self.assertEqual(r.returncode, 0, name + ": " + out)
+            self.assertIn(f"{len(fake)} characters", out, name)
+            self.assertNotIn(fake, out)
+
+    def test_clipboard_wait_by_default(self):
+        r = Env(self).kc("paste", "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("default 60" if WIN else "default 30", r.stdout)
+
+    @unittest.skipUnless(WIN, "the Windows skill text")
+    def test_windows_skill_text_names_app_and_60_seconds(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import keycondom
+        finally:
+            sys.path.pop(0)
+        text = keycondom.skill_text()
+        self.assertIn('--app "APP"', text)
+        self.assertIn("Ctrl+V in 60 seconds or less", text)
+        self.assertNotIn("30 seconds", text)
+
+    def test_app_option_on_paste_fields_and_grab(self):
+        e = Env(self)
+        for cmd in ("paste", "fields", "grab"):
+            r = e.kc(cmd, "--help")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--app", r.stdout, cmd)
+
+    def test_grab_app_needs_field(self):
+        r = Env(self).kc("grab", "kc_app", "--app", "notepad")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--app goes with --field", r.stderr)
+
+
 class NotReachable(unittest.TestCase):
     @unittest.skip("R7.4 PATH editing as a pure function on strings: the spec names no function; the registry tests above cover the logic on Windows (see disputes)")
     def test_path_string_logic(self):

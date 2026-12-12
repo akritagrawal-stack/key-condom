@@ -916,6 +916,9 @@ def cmd_paste(a):
             why = " (No Accessibility permission: run keycondom setup.)"
         elif info and not a.manual:
             why = " (No text field has the focus.)"
+        elif not info and not a.manual and not os.environ.get("KEYCONDOM_NO_CLAW"):
+            why = (" (The helper did not answer: run keycondom setup.)" if CLAW.exists()
+                   else " (The helper is not built: run keycondom setup.)")
         msg = (f'"{a.name}" is on the clipboard. Press {PASTE_KEY} in the target field now. '
                f"The clipboard clears in {a.clear} s.{why}")
     if a.burn:

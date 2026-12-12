@@ -1483,6 +1483,19 @@ class AgentWindowsTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--app goes with --field", r.stderr)
 
+    def test_paste_without_helper_says_why(self):
+        # a copy with no built helper (a fresh clone): the manual paste must say what to do, not give no reason
+        e = Env(self)
+        r = e.kc("grab", "kc_nohelper", "--stdin", input="sk-test-nohelper-123")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = e.kc("paste", "kc_nohelper", "--burn", "--clear", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("The helper is not built: run keycondom setup.", r.stdout)
+        r = e.kc("grab", "kc_nohelper", "--stdin", input="sk-test-nohelper-123")
+        r = e.kc("paste", "kc_nohelper", "--burn", "--clear", "1", KEYCONDOM_NO_CLAW="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("run keycondom setup", r.stdout, "the helper is turned off on purpose: no reason to name it")
+
 
 class NotReachable(unittest.TestCase):
     @unittest.skip("R7.4 PATH editing as a pure function on strings: the spec names no function; the registry tests above cover the logic on Windows (see disputes)")

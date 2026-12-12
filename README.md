@@ -61,7 +61,7 @@ Facts:
 | `keycondom grab NAME --field LABEL` | Reads the key directly from a field of the front app. |
 | `keycondom paste NAME` | Pastes the key into the focused text field of the front app. |
 | `keycondom paste NAME --field LABEL` | Finds the field by its label, gives it the focus, pastes the key. |
-| `keycondom paste NAME --manual` | Puts the key on the clipboard for 30 seconds. You press Cmd+V (Ctrl+V on Windows). |
+| `keycondom paste NAME --manual` | Puts the key on the clipboard for 30 seconds (60 on Windows). You press Cmd+V (Ctrl+V on Windows). |
 | `keycondom fields` | Lists the text fields of the front app (labels only). |
 | `keycondom write NAME --file .env --var OPENAI_API_KEY` | Writes `VAR=key` into an env file. |
 | `keycondom run -e VAR=NAME -- CMD` | Runs `CMD` with the key in `$VAR`. Masks the key in the output. |

@@ -1,7 +1,7 @@
 name: windows
 on:
   push:
-    paths-ignore: ["appcast.xml", ".github/workflows/update.yml", ".github/workflows/mac.yml", ".github/workflows/look.yml", "app.html"]
+    paths-ignore: ["appcast.xml", ".github/workflows/update.yml", ".github/workflows/mac.yml", ".github/workflows/look.yml"]
   workflow_dispatch:
 jobs:
   windows:
@@ -15,9 +15,27 @@ jobs:
       - name: Tests run with no app token (no sign-in on a runner)
         shell: bash
         run: mkdir -p "$RUNNER_TEMP/tok" && mv publik-app-token.txt "$RUNNER_TEMP/tok/"
-      - name: Build claw.exe and the test window (.NET Framework csc)
+      - name: Build claw.exe and the test window (.NET Framework csc, pinned WebView2 package)
         shell: cmd
         run: windows\build.cmd test
+      - name: The WebView2 Runtime is on the runner (installed from Microsoft if it is not)
+        shell: pwsh
+        run: |
+          function Test-WebView {
+            $p = Start-Process .\claw.exe -ArgumentList "webview" -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP\webview.txt"
+            return ($p.ExitCode -eq 0)
+          }
+          if (-not (Test-WebView)) {
+            Write-Host "No WebView2 Runtime on this runner: installing the Evergreen bootstrapper from Microsoft."
+            $setup = "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe"
+            Invoke-WebRequest -UseBasicParsing -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $setup
+            Start-Process $setup -ArgumentList "/silent", "/install" -Wait
+          }
+          if (-not (Test-WebView)) { throw "claw.exe webview finds no WebView2 Runtime on the runner" }
+          Get-Content "$env:RUNNER_TEMP\webview.txt"
+      - name: Python tests of keycondom.py with fakes (no Windows needed)
+        if: ${{ !cancelled() }}
+        run: python test/test_parity.py
       - name: Draw the animation sheet (claw frames)
         run: python windows/test_claw.py frames
       - name: Helper commands on a test window
@@ -29,13 +47,29 @@ jobs:
       - name: End to end through keycondom.py
         if: ${{ !cancelled() }}
         run: python windows/test_claw.py e2e
+      - name: WebView2 Runtime found by claw.exe webview
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py webview
+      - name: App window screens (claw.exe app, a picture of each)
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py app
+      - name: Bridge between the page and the program
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py bridge
+      - name: Sign-in window against a fake publik
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py signin
+      - name: Demo with the fake key text
+        if: ${{ !cancelled() }}
+        run: python windows/test_claw.py demo
       - name: Build keycondom.exe (Python inside, no Python needed on the user's computer)
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           python -m pip install --quiet pyinstaller
           python -m PyInstaller --noconfirm --onedir --console --name keycondom --hidden-import publik --distpath build/pyi --workpath build/work --specpath build keycondom.py
-          Copy-Item claw.exe build/pyi/keycondom/
+          # next to keycondom.exe: the window program, its WebView2 files and the page of the window
+          Copy-Item claw.exe, Microsoft.Web.WebView2.Core.dll, Microsoft.Web.WebView2.WinForms.dll, WebView2Loader.dll, app.html build/pyi/keycondom/
           New-Item -ItemType Directory -Force build/pyi/keycondom/skills/key-condom | Out-Null
           Copy-Item skills/key-condom/SKILL.md build/pyi/keycondom/skills/key-condom/
       - name: End to end through keycondom.exe
@@ -44,7 +78,28 @@ jobs:
         run: |
           $env:KC_EXE = "$PWD\build\pyi\keycondom\keycondom.exe"
           python windows/test_claw.py e2e
-      - name: Package dist/key-condom-windows.zip and dist/key-condom-setup.exe
+      - name: Sign claw.exe and keycondom.exe (only when the certificate secrets exist)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX_BASE64 -or -not $env:WINDOWS_CERT_PASSWORD) {
+            Write-Host "Signing skipped: the repository secrets WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD are not set."
+            exit 0
+          }
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $tool) { throw "signtool.exe was not found on the runner" }
+          $pfx = Join-Path $env:RUNNER_TEMP "kc-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          try {
+            & $tool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 claw.exe build/pyi/keycondom/claw.exe build/pyi/keycondom/keycondom.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+            Write-Host "Signed claw.exe and keycondom.exe"
+          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+      - name: Build dist/key-condom-setup.exe
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force
@@ -55,10 +110,43 @@ jobs:
           & $iscc /Q windows\setup.iss
           if ($LASTEXITCODE -ne 0) { throw "the installer build failed" }
           Get-Item dist/key-condom-setup.exe
+      - name: Sign the installer (only when the certificate secrets exist)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX_BASE64 -or -not $env:WINDOWS_CERT_PASSWORD) {
+            Write-Host "Signing skipped: the repository secrets WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD are not set."
+            exit 0
+          }
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $tool) { throw "signtool.exe was not found on the runner" }
+          $pfx = Join-Path $env:RUNNER_TEMP "kc-sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          try {
+            & $tool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 dist/key-condom-setup.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+            Write-Host "Signed dist/key-condom-setup.exe"
+          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+      - name: Install it silently and check the installed program
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
           # the installer installs with no questions, and the installed program runs
           $p = Start-Process dist\key-condom-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "the installer exit code is $($p.ExitCode)" }
-          $exe = "$env:LOCALAPPDATA\Programs\Key Condom\keycondom.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\Key Condom"
+          foreach ($f in "keycondom.exe", "claw.exe", "app.html", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll") {
+            if (!(Test-Path "$dir\$f")) { throw "the installer did not install $f" }
+          }
+          # R7: the command file and the PATH entry (once), made by the installer itself, before this step changes the profile
+          $bin = "$env:USERPROFILE\.keycondom\bin"
+          if (!(Test-Path "$bin\keycondom.cmd")) { throw "no keycondom.cmd after the install" }
+          $entries = @([Environment]::GetEnvironmentVariable("Path", "User") -split ";" | Where-Object { $_.TrimEnd("\") -ieq $bin })
+          if ($entries.Count -ne 1) { throw "the PATH of the user holds the folder of keycondom.cmd $($entries.Count) times, not once" }
+          $exe = "$dir\keycondom.exe"
           $env:USERPROFILE = "$env:RUNNER_TEMP\home"; New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
           $env:KEYCONDOM_HOME = "$env:USERPROFILE\.keycondom"
           $s = & $exe status | ConvertFrom-Json
@@ -69,7 +157,18 @@ jobs:
           & "$env:KEYCONDOM_HOME\bin\keycondom.cmd" list
           if ($LASTEXITCODE -ne 3) { throw "the sign-in gate must stop this command with exit 3, got $LASTEXITCODE" }
           Write-Host "INSTALLER PASS"
-          $items = @("claw.exe", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
+          exit 0
+      - name: Installer, PATH, command file and uninstall (R7)
+        if: ${{ !cancelled() }}
+        env:
+          KC_SETUP: dist\key-condom-setup.exe
+        run: python windows/test_claw.py path
+      - name: Package dist/key-condom-windows.zip
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          if (!(Test-Path publik-app-token.txt) -and (Test-Path "$env:RUNNER_TEMP/tok/publik-app-token.txt")) { Move-Item "$env:RUNNER_TEMP/tok/publik-app-token.txt" . -Force }
+          $items = @("claw.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "app.html", "keycondom.py", "publik.py", "publik-app-token.txt", "skills")
           if (Test-Path install.cmd) { $items += "install.cmd" }
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path $items -DestinationPath dist/key-condom-windows.zip -Force
@@ -91,6 +190,15 @@ jobs:
             out/put.png
             out/bin.png
             out/e2e-*.png
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: window
+          path: |
+            out/app*.png
+            out/signin*.png
+            out/demo*.png
+            out/bridge*.png
       - uses: actions/upload-artifact@v4
         with:
           name: key-condom-windows

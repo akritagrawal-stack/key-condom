@@ -3,7 +3,7 @@
 <style>
 :root{--red:#c8202f;--ink:#1a1a1d;--mute:#6b6b73;--line:#e4e4e8;--bg:#f6f5f2;--ok:#1f8a4c}
 *{box-sizing:border-box}
-body{margin:0;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;color:var(--ink);background:var(--bg);-webkit-user-select:none;user-select:none}
+body{margin:0;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue","Segoe UI",sans-serif;color:var(--ink);background:var(--bg);-webkit-user-select:none;user-select:none}
 main{max-width:560px;margin:0 auto;padding:26px 28px 30px}
 h1{font-size:26px;margin:0 0 2px;letter-spacing:-.02em}
 h2{font-size:19px;margin:0 0 6px}
@@ -18,9 +18,9 @@ h2{font-size:19px;margin:0 0 6px}
 .fake .bar span{flex:1;margin-left:8px;background:#fff;border-radius:6px;padding:3px 10px;font-size:12px;color:var(--mute)}
 .fake .body{padding:14px 16px 18px}
 .fake label{display:block;font-size:12.5px;font-weight:600;margin:0 0 5px}
-.fake .f{height:34px;border:1px solid #bdbdc4;border-radius:7px;padding:0 0 0 16px;display:flex;align-items:center;font:12px ui-monospace,Menlo,monospace;letter-spacing:4px;color:#1a1a1d;white-space:nowrap;overflow:hidden}
+.fake .f{height:34px;border:1px solid #bdbdc4;border-radius:7px;padding:0 0 0 16px;display:flex;align-items:center;font:12px ui-monospace,Menlo,Consolas,monospace;letter-spacing:4px;color:#1a1a1d;white-space:nowrap;overflow:hidden}
 .fake .f span{transition:opacity .25s}
-.fake .f.empty span{color:#a0a0a8;letter-spacing:0;font-family:-apple-system,sans-serif;font-size:13px}
+.fake .f.empty span{color:#a0a0a8;letter-spacing:0;font-family:-apple-system,"Segoe UI",sans-serif;font-size:13px}
 .dots{display:flex;gap:6px;margin:0 0 12px}
 .dots i{width:26px;height:4px;border-radius:2px;background:var(--line)}
 .dots i.on{background:var(--red)}
@@ -34,42 +34,59 @@ button:disabled{opacity:.5;cursor:default}
 .note{color:var(--mute);font-size:13px;margin:8px 0 0}
 .err{color:var(--red);font-size:13px;margin:8px 0 0}
 .ok{color:var(--ok);font-weight:600}
+.upd{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:13.5px}
+.upd button{padding:6px 12px;font-size:13px}
+.upd[hidden]{display:none}
+html.win{scrollbar-gutter:stable both-edges}                 /* Windows only: a classic scrollbar must not move the column */
+html.win main{padding:16px 28px 18px}
+html.win .fake .body{padding:10px 16px 12px}
 ol{margin:8px 0 0;padding-left:20px}
 ol li{margin:5px 0}
 h3{font-size:15px;margin:16px 0 0}
-code{font:12.5px ui-monospace,Menlo,monospace;background:#f0eff0;border-radius:5px;padding:1px 5px;-webkit-user-select:text;user-select:text}
+code{font:12.5px ui-monospace,Menlo,Consolas,monospace;background:#f0eff0;border-radius:5px;padding:1px 5px;-webkit-user-select:text;user-select:text}
 </style></head><body><main>
 <button id="demo" style="float:right;margin-top:2px" onclick="demo()">Show the animation</button>
 <h1>Key Condom</h1>
+<div class="upd" id="upd" hidden><span id="updtext"></span><button class="main" onclick="call('open_page')">Open the page</button></div>
 <p class="tag">Your agent moves an API key. Your agent never sees the key.</p>
-<div class="safe"><b>Your keys do not leave this Mac.</b>
+<div class="safe"><b id="safehead">Your keys do not leave this Mac.</b>
 <ul>
 <li>Key Condom sends no key to publik, to us, or to any server.</li>
-<li>A key stays in the macOS Keychain and deletes itself after 15 minutes.</li>
+<li id="safekey">A key stays in the macOS Keychain and deletes itself after 15 minutes.</li>
 <li>The animation shows random characters. It never gets the key.</li>
 <li>publik gets only your sign-in and a count that you used the app: app name, version and system.</li>
 </ul></div>
 <div class="card"><div class="dots" id="dots"></div><div id="step"></div></div>
 </main>
 <script>
-const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kc;
+// The transport tells the system: WKWebView on the Mac, WebView2 on Windows. A plain browser has none (test data; ?os=windows shows the Windows texts).
+const mac = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kc;
+const win = !mac && window.chrome && window.chrome.webview;
+const native = mac || win;
 const waiting = {}; let seq = 0;
 window.__reply = (id, text) => { const f = waiting[id]; delete waiting[id]; if (f) f(JSON.parse(text)); };
 const test = new URLSearchParams(location.search);
+const W = native ? !!win : test.get("os") === "windows";
 function call(op, args) {
   if (!native) {   // a plain browser: test data only
-    const s = {token: true, signed_in: test.get("in") === "1", claude: false, codex: false, claude_found: true, codex_found: true};
+    const s = {token: true, signed_in: test.get("in") === "1", claude: false, codex: false, claude_found: true, codex_found: true, signin_window: true};
     return Promise.resolve(op === "status" ? s : {ok: true, files: ["~/.claude/skills/key-condom/SKILL.md"]});
   }
   return new Promise(done => { const id = ++seq; waiting[id] = done; native.postMessage({id, op, args: args || []}); });
 }
-const S = {page: test.get("page") || "signin", os: test.get("os") || null, agent: test.get("agent") || null, status: {}, busy: false, error: "", added: test.get("added") === "1"};
+const S = {page: test.get("page") || "signin", os: test.get("os") || (W ? "windows" : "mac"), agent: test.get("agent") || null, status: {}, busy: false, error: "", added: test.get("added") === "1"};
 const $ = h => { document.getElementById("step").innerHTML = h; };
 const pages = ["signin", "os", "agent", "steps"];
 function go(page) { S.page = page; S.error = ""; draw(); }
 function agents() { return S.agent === "both" ? ["claude", "codex"] : [S.agent]; }
 const NAME = {claude: "Claude Code", codex: "Codex"};
-const DIR = {claude: "~/.claude/skills/key-condom/SKILL.md", codex: "~/.codex/skills/key-condom/SKILL.md"};
+const DIR = W ? {claude: "%USERPROFILE%\\.claude\\skills\\key-condom\\SKILL.md", codex: "%USERPROFILE%\\.codex\\skills\\key-condom\\SKILL.md"}
+  : {claude: "~/.claude/skills/key-condom/SKILL.md", codex: "~/.codex/skills/key-condom/SKILL.md"};
+if (W) {
+  document.documentElement.classList.add("win");
+  document.getElementById("safehead").textContent = "Your keys do not leave this computer.";
+  document.getElementById("safekey").textContent = "A key stays in a file that Windows encrypts for your account and deletes itself after 15 minutes.";
+}
 
 async function signIn() {
   S.busy = true; S.error = ""; draw();
@@ -125,13 +142,15 @@ function draw() {
   const err = S.error ? `<p class="err">${S.error}</p>` : "";
   if (S.page === "signin") {
     if (S.status.token === false) return $(`<h2>Sign in with publik</h2><p>This copy has no publik app token. The sign-in is off.</p><div class="row"><span></span><button class="main" onclick="go('os')">Continue</button></div>`);
-    return $(`<h2>Sign in with publik</h2><p>Key Condom uses your publik account. It is free and it uses no AI. Click the button and sign in. No browser opens.</p>
-      <div class="row"><span class="note">${S.busy ? "The sign-in window is open." : ""}</span><button class="main" ${S.busy ? "disabled" : ""} onclick="signIn()">Sign in with publik</button></div>${err}`);
+    const inApp = !W || S.status.signin_window === true;     // a sign-in window opens; else the browser does (Windows with no web view)
+    return $(`<h2>Sign in with publik</h2><p>Key Condom uses your publik account. It is free and it uses no AI. Click the button and sign in. ${inApp ? "No browser opens." : "Your browser opens."}</p>
+      <div class="row"><span class="note">${S.busy ? (inApp ? "The sign-in window is open." : "Waiting for you to sign in in your browser.") : ""}</span><button class="main" ${S.busy ? "disabled" : ""} onclick="signIn()">Sign in with publik</button></div>${err}`);
   }
   if (S.page === "os") return $(`<h2>Which computer does your agent run on?</h2>
       <div class="pick"><button class="${S.os === "mac" ? "sel" : ""}" onclick="S.os='mac';draw()">Mac</button><button class="${S.os === "windows" ? "sel" : ""}" onclick="S.os='windows';draw()">Windows</button></div>
-      ${S.os === "windows" ? `<p class="err">This app is the Mac version. On the Windows computer, download key-condom-windows.zip from the Key Condom page, open the folder, and run install.cmd. It asks the same questions.</p>` : ""}
-      <div class="row"><span></span><button class="main" ${S.os === "mac" ? "" : "disabled"} onclick="go('agent')">Continue</button></div>`);
+      ${S.os === "windows" && !W ? `<p class="err">This app is the Mac version. On the Windows computer, download Key Condom for Windows from the Key Condom page and run it.</p>` : ""}
+      ${S.os === "mac" && W ? `<p class="err">This app is the Windows version. On the Mac, download Key Condom for Mac from the Key Condom page.</p>` : ""}
+      <div class="row"><span></span><button class="main" ${S.os === (W ? "windows" : "mac") ? "" : "disabled"} onclick="go('agent')">Continue</button></div>`);
   if (S.page === "agent") return $(`<h2>Which agent do you use?</h2>
       <div class="pick">${["claude", "codex", "both"].map(a => `<button class="${S.agent === a ? "sel" : ""}" onclick="S.agent='${a}';S.added=false;draw()">${a === "both" ? "Both" : NAME[a]}</button>`).join("")}</div>
       <div class="row"><button onclick="go('os')">Back</button><button class="main" ${S.agent ? "" : "disabled"} onclick="go('steps')">Continue</button></div>`);
@@ -145,17 +164,23 @@ function draw() {
       <li>${S.added ? "Key Condom wrote" : "Key Condom writes"} the skill file <code>${DIR[a]}</code>.</li>
       <li>Start a new ${NAME[a]} session. An open session does not see the new skill.</li>
       <li>Give the agent a task that needs a key. Example: <code>Copy my API key from this page into the .env file with Key Condom.</code></li>
-      <li>macOS asks for the Accessibility permission the first time. Allow it for the app that runs ${NAME[a]}${a === "claude" ? " (your terminal or the Claude app)" : " (your terminal or the Codex app)"}.</li>
+      <li>${W ? "Windows needs no permission for Key Condom." : `macOS asks for the Accessibility permission the first time. Allow it for the app that runs ${NAME[a]}${a === "claude" ? " (your terminal or the Claude app)" : " (your terminal or the Codex app)"}.`}</li>
     </ol>`).join("");
   $(`<h2>Add Key Condom to ${names}</h2>${top}${per}
-     ${S.added ? `<div class="row"><span></span><button class="main" onclick="call('quit')">Close</button></div><p class="note">You can close this window. The command <code>keycondom</code> stays.</p>` : ""}`);
+     ${S.added ? `<div class="row"><span></span><button class="main" onclick="call('quit')">Close</button></div><p class="note">You can close this window. The command <code>keycondom</code> stays.${W ? " Open a new terminal to use it." : ""}</p>` : ""}`);
 }
 (async () => {
   call("refresh");   // after an app update: the installed command and skill files get the new version
   S.status = await call("status");
   if (S.page === "signin" && S.status.signed_in) S.page = "os";
-  if (!S.os) S.os = "mac";
   draw();
+  if (W) call("update").then(r => {   // Windows: a notice only; the Mac updates itself (Sparkle)
+    if (!r || r.newer !== true || !r.latest) return;
+    document.getElementById("updtext").textContent = "Version " + r.latest + " is ready. Download it from the Key Condom page.";
+    document.getElementById("upd").hidden = false;
+  });
+  const probe = test.get("bridge");   // a test: ask the bridge one question and show the answer in the window title
+  if (["status", "update", "refresh"].includes(probe)) call(probe).then(r => { document.title = "bridge " + probe + " " + JSON.stringify(r); });
   if (test.get("autodemo")) setTimeout(demo, 1500);
 })();
 </script></body></html>

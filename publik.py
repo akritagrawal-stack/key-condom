@@ -29,7 +29,19 @@ USES_AI = False  # False: the app calls no model. It still signs in and counts u
 ORIGIN = os.environ.get("PUBLIK_ORIGIN") or "https://publikhq.com"  # PUBLIK_ORIGIN: tests only
 DEFAULT_BASE_URL = f"{ORIGIN}/api/v1"
 MODELS = {"fast": "publik-fast", "balanced": "publik-balanced", "smart": "publik-smart"}  # a tier, or a vendor/model name from GET /api/v1/models; never a bare vendor model name
-POLL_SECONDS, POLL_LIMIT_SECONDS = 3, 600
+
+
+def _env_seconds(name, default):
+    """A test-only number from the environment (fractions allowed). Not set or not a positive number: the default."""
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+POLL_SECONDS = _env_seconds("PUBLIK_POLL_SECONDS", 3)               # PUBLIK_POLL_SECONDS, PUBLIK_POLL_LIMIT_SECONDS: tests only
+POLL_LIMIT_SECONDS = _env_seconds("PUBLIK_POLL_LIMIT_SECONDS", 600)
 OS = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux" if sys.platform.startswith("linux") else None)
 
 

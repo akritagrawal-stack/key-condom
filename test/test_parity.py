@@ -1483,6 +1483,34 @@ class AgentWindowsTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--app goes with --field", r.stderr)
 
+    def test_no_paste_key_when_the_front_app_changed(self):
+        # the person switched apps while the animation started: no paste key, the clipboard is cleared, exit 4
+        sys.path.insert(0, str(ROOT))
+        try:
+            import keycondom
+        finally:
+            sys.path.pop(0)
+        clip = {"v": "sk-test-front-123"}
+        saved = (keycondom.claw_json, keycondom.clip_get, keycondom.clip_set)
+        self.addCleanup(lambda: setattr(keycondom, "claw_json", saved[0]) or setattr(keycondom, "clip_get", saved[1])
+                        or setattr(keycondom, "clip_set", saved[2]))
+        keycondom.clip_get = lambda: clip["v"]
+        keycondom.clip_set = lambda v: clip.update(v=v)
+        checked = {"front": {"pid": 111, "name": "TextEdit"}}
+        keycondom.claw_json = lambda *a, **k: {"front": {"pid": 111}}
+        keycondom.still_front(checked, clip["v"], "k")          # same app: goes on
+        self.assertEqual(clip["v"], "sk-test-front-123")
+        keycondom.claw_json = lambda *a, **k: {"front": {"pid": 222}}
+        with self.assertRaises(SystemExit) as cm:
+            keycondom.still_front(checked, clip["v"], "k")
+        self.assertEqual(cm.exception.code, 4)
+        self.assertEqual(clip["v"], "", "the key must not stay on the clipboard")
+        keycondom.claw_json = lambda *a, **k: None               # no answer: also no paste key
+        clip["v"] = "sk-test-front-123"
+        with self.assertRaises(SystemExit):
+            keycondom.still_front(checked, clip["v"], "k")
+
+    @unittest.skipUnless(WIN, "storing a key on macOS uses the real Keychain and this harness has no fake keychain")
     def test_paste_without_helper_says_why(self):
         # a copy with no built helper (a fresh clone): the manual paste must say what to do, not give no reason
         e = Env(self)

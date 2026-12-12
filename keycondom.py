@@ -857,6 +857,19 @@ def arrived_soon(sel, secret, seconds=2.0):
         time.sleep(0.25)
 
 
+def still_front(info, secret, name):
+    """Right before the paste key: the app that was checked must still be the front app. The animation start
+    can take seconds, and the person may switch apps meanwhile: the paste key would then put the key into
+    whatever app is in front. If the front app changed, clear the clipboard and stop."""
+    now = claw_json("rect") or {}
+    if (now.get("front") or {}).get("pid") != ((info or {}).get("front") or {}).get("pid"):
+        if sha(clip_get()) == sha(secret):
+            clip_set("")
+        die(f'the front app changed before the paste, thus Key Condom did not press {PASTE_KEY}. '
+            f'The clipboard is clear. The stored key "{name}" is still here. '
+            "Bring the target app to the front and run the command again.", 4)
+
+
 def cmd_paste(a):
     secret = need(a.name)
     if a.app:
@@ -882,6 +895,7 @@ def cmd_paste(a):
     clip_set(secret)
     if auto:
         sel = a.field or "focused"
+        still_front(info, secret, a.name)
         subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
         time.sleep(0.35)
         # the field of an app that shows only its page cannot be read back: reading the page would say "not there"
@@ -892,6 +906,7 @@ def cmd_paste(a):
                 claw_json("focus", a.field)
                 time.sleep(0.2)
             clip_set(secret)
+            still_front(info, secret, a.name)
             subprocess.run([str(CLAW), "pastekey"], timeout=5, **QUIET)
             time.sleep(0.5)
             ok = arrived_soon(sel, secret)

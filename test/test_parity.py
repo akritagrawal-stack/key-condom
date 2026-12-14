@@ -43,10 +43,15 @@ NEW_RED_WIN = ("This app is the Windows version. On the Mac, download Key Condom
 
 # ---------------------------------------------------------------- helpers
 
+# The Mac release that the Mac text must stay equal to (R9.1). It was origin/main until the Windows work was
+# merged into main; since then origin/main holds the Windows text too, so the tests compare with this tag.
+MAC_BASE = "v0.1.7"
+
+
 def git_show(path):
-    """Text of a file at origin/main, or None when git or that ref is not there."""
+    """Text of a file at the Mac release MAC_BASE, or None when git or that tag is not there."""
     try:
-        r = subprocess.run(["git", "-C", str(ROOT), "show", "origin/main:" + path], capture_output=True, timeout=30)
+        r = subprocess.run(["git", "-C", str(ROOT), "show", MAC_BASE + ":" + path], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -819,14 +824,14 @@ class TextTests(unittest.TestCase):
     def test_skill_md_is_still_the_mac_text(self):
         old = git_show("skills/key-condom/SKILL.md")
         if old is None:
-            self.skipTest("origin/main is not available")
+            self.skipTest("the Mac release tag %s is not available" % MAC_BASE)
         self.assertEqual((ROOT / "skills" / "key-condom" / "SKILL.md").read_bytes().replace(b"\r\n", b"\n"),
                          old.replace(b"\r\n", b"\n"), "SKILL.md in the repo must stay the Mac text (R9.1)")
 
     def test_readme_keeps_every_mac_line_and_gains_windows(self):
         old = git_show("README.md")
         if old is None:
-            self.skipTest("origin/main is not available")
+            self.skipTest("the Mac release tag %s is not available" % MAC_BASE)
         new = (ROOT / "README.md").read_text(encoding="utf-8")
         text = new
         for a in ("Cmd+V", "Accessibility"):
@@ -900,7 +905,7 @@ class CiFileTests(unittest.TestCase):
     def test_mac_workflow_only_gains_lines(self):
         old = git_show(".github/workflows/mac.yml")
         if old is None:
-            self.skipTest("origin/main is not available")
+            self.skipTest("the Mac release tag %s is not available" % MAC_BASE)
         new = self.wf("mac.yml")
         for line in old.decode("utf-8").splitlines():
             if line.strip():
@@ -1038,7 +1043,7 @@ def tearDownModule():
 
 @functools.lru_cache(maxsize=None)
 def render(which, query, via="", status_json="", upd_json="null", click="", budget=6000):
-    """which: 'old' (origin/main) or 'new' (this tree). via: '', 'mac', 'win' or 'mac+win' (a fake transport
+    """which: 'old' (the Mac release MAC_BASE) or 'new' (this tree). via: '', 'mac', 'win' or 'mac+win' (a fake transport
     that is injected before the page script). Returns (visible text, log of the messages the page sent)."""
     w = work_dir()
     src = (w / "old" / "app.html") if which == "old" else ROOT / "app.html"
@@ -1077,13 +1082,13 @@ def norm(s):
 
 @unittest.skipUnless(BROWSER, "no Chrome, Edge or Chromium found (set KEYCONDOM_TEST_BROWSER to one)")
 class MacPageUnchangedTests(unittest.TestCase):
-    """Every Mac text of app.html is the text of origin/main, except the one red line of R3.3.
-    The two pages (origin/main and this tree) are loaded in a real browser, with a fake Mac transport."""
+    """Every Mac text of app.html is the text of the Mac release MAC_BASE, except the one red line of R3.3.
+    The two pages (MAC_BASE and this tree) are loaded in a real browser, with a fake Mac transport."""
 
     @classmethod
     def setUpClass(cls):
         if git_show("app.html") is None:
-            raise unittest.SkipTest("origin/main is not available")
+            raise unittest.SkipTest("the Mac release tag %s is not available" % MAC_BASE)
 
     QUERIES = ["page=signin", "page=os&os=mac", "page=agent&os=mac", "page=steps&agent=claude&os=mac",
                "page=steps&agent=codex&os=mac", "page=steps&agent=both&os=mac",
